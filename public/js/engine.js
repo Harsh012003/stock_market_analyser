@@ -1,4 +1,4 @@
-// Deterministic, Factual Financial Calculation Engine
+// Deterministic, Factual Financial Calculation, Search & Peer Engine
 
 export const DEFAULT_WEIGHTS = {
   valuation: 25,
@@ -16,11 +16,22 @@ export const DEFAULT_SETTINGS = {
   cacheTtlMinutes: 15,
 };
 
+const LEGAL_SUFFIXES = new Set([
+  "ltd",
+  "limited",
+  "company",
+  "co",
+  "corp",
+  "corporation",
+  "plc",
+  "inc",
+  "pvt",
+]);
+
 export function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
 }
 
-// Levenshtein distance for fuzzy search
 function levenshtein(a, b) {
   const m = a.length;
   const n = b.length;
@@ -40,46 +51,144 @@ function levenshtein(a, b) {
   return dp[m][n];
 }
 
-export function fuzzyMatchStocks(query, stockMap, tolerancePct = 20) {
-  const q = (query || "").trim().toLowerCase();
-  if (!q) return [];
-  const maxDistRatio = clamp(tolerancePct / 100, 0.05, 0.6);
+/**
+ * Search ISIN-linked NSE/BSE Master Universe with .BO / 6-digit BSE targeting,
+ * legal suffix stripping, corporate-action aliases, and multi-token matching.
+ */
+export function searchMasterUniverse(query, universe, tolerancePct = 20) {
+  const raw = (query || "").trim();
+  if (!raw || !Array.isArray(universe)) return [];
+  const qLower = raw.toLowerCase();
+  const forceBse = qLower.endsWith(".bo") || /^\d{6}$/.test(qLower);
+  const cleanQ = qLower.replace(/\.(ns|bo)$/i, "");
+  const qTokens = cleanQ.split(/\s+/).filter((t) => t && !LEGAL_SUFFIXES.has(t));
+  const maxDistRatio = clamp(tolerancePct / 100, 0.05, 0.45);
 
-  const scored = [];
-  for (const stock of Object.values(stockMap)) {
-    const sym = stock.symbol.toLowerCase();
-    const symBase = sym.replace(/\.(ns|bo)$/, "");
-    const name = stock.name.toLowerCase();
+  const results = [];
+  for (const item of universe) {
+    const nseBase = (item.nseSymbol || "").toLowerCase();
+    const bseCode = String(item.bseCode || "").toLowerCase();
+    const isin = (item.isin || "").toLowerCase();
+    const nameLower = (item.name || "").toLowerCase();
+    const aliases = (item.aliases || []).map((a) => a.toLowerCase());
 
-    if (sym === q || symBase === q) {
-      scored.push({ stock, score: 1.0, matchType: "exact" });
+    if (forceBse && !bseCode) continue;
+
+    // 1. Exact ticker, BSE scrip code, ISIN, or corporate alias match
+    if (
+      nseBase === cleanQ ||
+      bseCode === cleanQ ||
+      isin === cleanQ ||
+      aliases.includes(cleanQ)
+    ) {
+      const symbol = forceBse && item.bseTicker ? item.bseTicker : item.primaryTicker;
+      results.push({ item, symbol, score: 1.0, matchType: "exact" });
       continue;
     }
-    if (name.includes(q) || symBase.includes(q)) {
-      scored.push({ stock, score: 0.92, matchType: "substring" });
-      continue;
+
+    // 2. Prefix & multi-token word matching
+    const nameTokens = nameLower.split(/\s+/).filter((t) => t && !LEGAL_SUFFIXES.has(t));
+    let score = 0;
+    if (nseBase.startsWith(cleanQ) || nameLower.startsWith(cleanQ)) {
+      score = 0.9;
+    } else if (
+      qTokens.length > 0 &&
+      qTokens.every((qt) => nameTokens.some((nt) => nt.startsWith(qt)))
+    ) {
+      score = 0.85;
+    } else if (qTokens.length > 0) {
+      const compactQ = qTokens.join("");
+      const targets = [nseBase, nameTokens.join(""), ...nameTokens];
+      let bestSim = 0;
+      for (const target of targets) {
+        if (!target) continue;
+        const dist = levenshtein(compactQ, target);
+        const sim = 1 - dist / Math.max(compactQ.length, target.length, 1);
+        if (sim > bestSim) bestSim = sim;
+      }
+      if (bestSim >= 1 - maxDistRatio) score = bestSim * 0.82;
     }
 
-    // Compare against symbol base and name words
-    const candidates = [symBase, ...name.split(/\s+/)];
-    let bestSim = 0;
-    for (const cand of candidates) {
-      if (!cand) continue;
-      const dist = levenshtein(q, cand);
-      const sim = 1 - dist / Math.max(q.length, cand.length, 1);
-      if (sim > bestSim) bestSim = sim;
-    }
-    if (bestSim >= 1 - maxDistRatio * 1.5) {
-      scored.push({ stock, score: bestSim, matchType: "fuzzy" });
+    if (score > 0) {
+      const symbol = forceBse && item.bseTicker ? item.bseTicker : item.primaryTicker;
+      results.push({
+        item,
+        symbol,
+        score,
+        matchType: score >= 0.85 ? "prefix" : "fuzzy",
+      });
     }
   }
 
-  return scored.sort((a, b) => b.score - a.score);
+  return results.sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Show disambiguation whenever multiple close candidates exist (e.g. "Tata", "India").
+ */
+export function resolveSearchAction(matches) {
+  if (!matches || matches.length === 0) return { action: "not_found" };
+  const [top, second] = matches;
+  const clearWinner =
+    top.matchType === "exact" ||
+    (top.score >= 0.88 && (!second || top.score - second.score >= 0.12));
+  if (clearWinner) {
+    return { action: "load", symbol: top.symbol, matchType: top.matchType };
+  }
+  return { action: "disambiguate", candidates: matches.slice(0, 8) };
+}
+
+/**
+ * SEBI 4-Tier Basic Industry Peer Selection with log market-cap proximity.
+ */
+export function selectSectorPeers(targetStock, masterUniverse, limit = 4) {
+  if (!targetStock || !Array.isArray(masterUniverse)) {
+    return { peers: [], matchLevel: "None" };
+  }
+  const candidates = masterUniverse.filter(
+    (s) => s.primaryTicker !== targetStock.symbol && s.nseSymbol !== targetStock.symbol.replace(/\.(NS|BO)$/i, "")
+  );
+
+  let pool = candidates.filter(
+    (s) => targetStock.basicIndustry && s.basicIndustry === targetStock.basicIndustry
+  );
+  let matchLevel = "Basic Industry";
+
+  if (
+    pool.length < 3 &&
+    targetStock.industry &&
+    targetStock.basicIndustry !== "Diversified"
+  ) {
+    pool = candidates.filter((s) => s.industry === targetStock.industry);
+    matchLevel = "Industry";
+  }
+
+  if (pool.length === 0) {
+    return { peers: [], matchLevel: "Diversified / Sum-of-the-Parts" };
+  }
+
+  const targetMcap = Math.max(targetStock.marketCapCr || 1, 1);
+  pool.sort(
+    (a, b) =>
+      Math.abs(Math.log(Math.max(a.marketCapCr || 1, 1) / targetMcap)) -
+      Math.abs(Math.log(Math.max(b.marketCapCr || 1, 1) / targetMcap))
+  );
+
+  return { peers: pool.slice(0, limit), matchLevel };
+}
+
+export function isFinancialCompany(stock) {
+  return Boolean(
+    stock?.isFinancial ||
+      /bank|financial|nbfc|insurance|capital\s*markets|credit\s*services|asset\s*management|holding\s*company/i.test(
+        `${stock?.macroSector || ""} ${stock?.sector || ""} ${stock?.industry || ""} ${stock?.basicIndustry || ""}`
+      )
+  );
 }
 
 /**
  * Benjamin Graham Number: sqrt(22.5 * EPS * BVPS)
- * Returns null when EPS <= 0 or BVPS <= 0 (to remain strictly factual).
+ * Returns null when EPS <= 0 or BVPS <= 0.
  */
 export function computeGrahamNumber(eps, bvps) {
   if (typeof eps !== "number" || typeof bvps !== "number") return null;
@@ -88,42 +197,75 @@ export function computeGrahamNumber(eps, bvps) {
 }
 
 /**
- * 2-Stage DCF Intrinsic Value per share (in INR)
- * For Banks/NBFCs (isFinancial = true), uses Justified P/B Excess Return model:
- *   Intrinsic Price = BVPS * (ROE - g_terminal) / (CostOfEquity - g_terminal)
+ * Capital-Weighted After-Tax WACC DCF (Non-Financials) & 2-Stage Excess Return Model (Banks/NBFCs).
  */
 export function computeIntrinsicDcf(stock) {
   const f = stock.fundamentals || {};
-  const isFin =
-    stock.isFinancial ||
-    /bank|financial|nbfc|insurance/i.test(`${stock.sector} ${stock.industry}`);
+  const isFin = isFinancialCompany(stock);
 
   const beta = clamp(f.beta ?? 1.0, 0.5, 1.8);
-  const rf = 0.07; // India 10Y G-Sec yield proxy (7.0%)
-  const erp = 0.055; // India Equity Risk Premium (5.5%)
-  const wacc = clamp(rf + beta * erp, 0.095, 0.15);
-  const terminalG = 0.045; // Conservative 4.5% terminal growth
+  const rf = 0.0725; // India 10Y G-Sec yield (7.25%)
+  const erp = 0.0475; // Implied India ERP (4.75%)
+  const costOfEquity = clamp(rf + beta * erp, 0.095, 0.155);
+  const terminalG = 0.045;
 
+  // 2-Stage Excess Return Model for Banks / NBFCs / Financials
   if (isFin) {
     if (!f.bvps || !f.roePct || f.bvps <= 0) {
-      return { value: null, method: "Justified P/B", waccPct: Number((wacc * 100).toFixed(2)) };
+      return {
+        value: null,
+        method: "2-Stage Excess Return",
+        waccPct: Number((costOfEquity * 100).toFixed(2)),
+      };
     }
-    const roe = clamp(f.roePct / 100, 0.06, 0.28);
-    const justifiedPb = clamp((roe - terminalG) / Math.max(wacc - terminalG, 0.03), 0.6, 5.5);
+    const roe = clamp(f.roePct / 100, 0.08, 0.28);
+    const retention = clamp(1 - (f.dividendYieldPct ? 0.22 : 0.2), 0.65, 0.9);
+    let bv = f.bvps;
+    let pvExcess = 0;
+
+    for (let yr = 1; yr <= 5; yr++) {
+      const yrRoe = roe + ((Math.max(roe * 0.85, costOfEquity + 0.01) - roe) * (yr - 1)) / 4;
+      const excessReturn = bv * (yrRoe - costOfEquity);
+      pvExcess += excessReturn / Math.pow(1 + costOfEquity, yr);
+      bv = bv * (1 + yrRoe * retention);
+    }
+
+    const terminalRoe = clamp(roe * 0.85, costOfEquity + 0.015, 0.22);
+    const terminalSpread = (bv * (terminalRoe - costOfEquity)) / Math.max(costOfEquity - terminalG, 0.03);
+    const pvTerminal = terminalSpread / Math.pow(1 + costOfEquity, 5);
+    const intrinsic = Math.max(0, f.bvps + pvExcess + pvTerminal);
+
     return {
-      value: Number((f.bvps * justifiedPb).toFixed(2)),
-      method: "Justified P/B (Bank/NBFC)",
-      waccPct: Number((wacc * 100).toFixed(2)),
+      value: Number(intrinsic.toFixed(2)),
+      method: "2-Stage Excess Return (Bank/NBFC)",
+      waccPct: Number((costOfEquity * 100).toFixed(2)),
       growthPct: Number((terminalG * 100).toFixed(1)),
     };
   }
 
+  // Capital-weighted after-tax WACC for Non-Financials
+  const mcapCr = stock.marketCapCr || (stock.price && f.sharesCr ? stock.price * f.sharesCr : 0);
+  const debtCr = Math.max(0, f.totalDebtCr ?? Math.max(0, f.netDebtCr ?? 0));
+  const totalCap = mcapCr + debtCr;
+  const kdPreTax = 0.085;
+  const taxRate = 0.2517;
+  const kdAfterTax = kdPreTax * (1 - taxRate);
+
+  const wacc =
+    totalCap > 0
+      ? clamp((mcapCr / totalCap) * costOfEquity + (debtCr / totalCap) * kdAfterTax, 0.085, 0.145)
+      : costOfEquity;
+
   if (!f.fcfCr || f.fcfCr <= 0 || !f.sharesCr || f.sharesCr <= 0) {
-    return { value: null, method: "2-Stage FCFF DCF", waccPct: Number((wacc * 100).toFixed(2)) };
+    return {
+      value: null,
+      method: "2-Stage FCFF DCF",
+      waccPct: Number((wacc * 100).toFixed(2)),
+    };
   }
 
   const rawGrowth = (f.earningsGrowthPct ?? f.revenueGrowthPct ?? 10) / 100;
-  const g1 = clamp(rawGrowth, 0.04, 0.16);
+  const g1 = clamp(rawGrowth, 0.05, 0.16);
 
   let pvFcf = 0;
   let fcf = f.fcfCr;
@@ -145,16 +287,18 @@ export function computeIntrinsicDcf(stock) {
   };
 }
 
+/**
+ * Standardized Margin of Safety (% upside/downside vs current price):
+ * ((intrinsic - currentPrice) / currentPrice) * 100
+ */
 export function computeMarginOfSafety(intrinsicValue, currentPrice) {
-  if (!intrinsicValue || !currentPrice || intrinsicValue <= 0) return null;
-  return Number((((intrinsicValue - currentPrice) / intrinsicValue) * 100).toFixed(1));
+  if (!intrinsicValue || !currentPrice || currentPrice <= 0) return null;
+  return Number((((intrinsicValue - currentPrice) / currentPrice) * 100).toFixed(1));
 }
 
 export function computeQualityAssessment(stock) {
   const f = stock.fundamentals || {};
-  const isFin =
-    stock.isFinancial ||
-    /bank|financial|nbfc|insurance/i.test(`${stock.sector} ${stock.industry}`);
+  const isFin = isFinancialCompany(stock);
 
   const checks = [];
   let points = 0;
@@ -163,77 +307,88 @@ export function computeQualityAssessment(stock) {
   // 1. ROE
   maxPoints += 3;
   const roe = f.roePct;
-  const roePass = roe !== null && roe >= 15;
+  const roePass = roe !== null && roe !== undefined && roe >= 15;
   if (roePass) points += roe >= 22 ? 3 : 2.5;
-  else if (roe !== null && roe >= 10) points += 1.5;
+  else if (roe !== null && roe !== undefined && roe >= 10) points += 1.5;
   checks.push({
-    label: `ROE (${roe !== null ? roe.toFixed(1) + "%" : "N/A"})`,
+    label: `ROE (${roe !== null && roe !== undefined ? roe.toFixed(1) + "%" : "N/A"})`,
     passed: roePass,
     note: roePass ? "Strong capital return (>=15%)" : "Below 15% benchmark",
   });
 
-  // 2. ROCE (for non-financials) or Earnings Stability (for financials)
-  maxPoints += 3;
   if (isFin) {
-    const pbOk = f.pb !== null && f.pb <= 4.5 && (f.roePct ?? 0) >= 15;
-    if (pbOk) points += 2.5;
+    // 2. Return on Assets (RoA)
+    maxPoints += 3;
+    const roa = f.roaPct;
+    const roaPass = roa !== null && roa !== undefined ? roa >= 1.2 : (roe ?? 0) >= 15;
+    if (roaPass) points += 2.7;
     else points += 1.5;
     checks.push({
-      label: `Bank/NBFC Capital Efficiency`,
-      passed: (f.roePct ?? 0) >= 15,
-      note: "ROCE N/A for financials; evaluated via ROE & P/B",
+      label: `RoA (${roa !== null && roa !== undefined ? roa.toFixed(2) + "%" : "N/A"})`,
+      passed: roaPass,
+      note: roa !== null && roa !== undefined ? "Bank/NBFC asset profitability (>=1.2%)" : "Derived via ROE stability",
+    });
+
+    // 3. Capital Adequacy (CAR)
+    maxPoints += 2;
+    const car = f.carPct;
+    const carPass = car !== null && car !== undefined ? car >= 14 : (f.earningsGrowthPct ?? 0) >= 10;
+    if (carPass) points += 2;
+    else points += 1;
+    checks.push({
+      label: `Capital Adequacy (${car !== null && car !== undefined ? car.toFixed(1) + "%" : "N/A"})`,
+      passed: carPass,
+      note: car !== null && car !== undefined ? "Well-capitalized (>=14%)" : "D/E N/A for financials",
+    });
+
+    // 4. Asset Quality (Net NPA)
+    maxPoints += 2;
+    const nnpa = f.netNpaPct;
+    const npaPass = nnpa !== null && nnpa !== undefined ? nnpa <= 1.0 : true;
+    if (npaPass) points += 2;
+    else points += 0.5;
+    checks.push({
+      label: `Net NPA (${nnpa !== null && nnpa !== undefined ? nnpa.toFixed(2) + "%" : "N/A"})`,
+      passed: npaPass,
+      note: npaPass ? "Clean loan book (<=1.0%)" : "Watch asset quality",
     });
   } else {
+    // 2. ROCE
+    maxPoints += 3;
     const roce = f.rocePct;
-    const rocePass = roce !== null && roce >= 15;
+    const rocePass = roce !== null && roce !== undefined && roce >= 15;
     if (rocePass) points += roce >= 22 ? 3 : 2.5;
-    else if (roce !== null && roce >= 10) points += 1.5;
+    else if (roce !== null && roce !== undefined && roce >= 10) points += 1.5;
     checks.push({
-      label: `ROCE (${roce !== null ? roce.toFixed(1) + "%" : "N/A"})`,
+      label: `ROCE (${roce !== null && roce !== undefined ? roce.toFixed(1) + "%" : "N/A"})`,
       passed: rocePass,
       note: rocePass ? "Healthy operating capital return" : "ROCE below 15% or unavailable",
     });
-  }
 
-  // 3. Debt-to-Equity (non-financials) or Growth Consistency (financials)
-  maxPoints += 2;
-  if (isFin) {
-    const eg = f.earningsGrowthPct ?? 0;
-    const egPass = eg >= 10;
-    if (egPass) points += 2;
-    else if (eg >= 5) points += 1;
-    checks.push({
-      label: `Profit Growth (${eg.toFixed(1)}%)`,
-      passed: egPass,
-      note: "D/E not applicable to deposit-taking institutions",
-    });
-  } else {
+    // 3. Debt-to-Equity
+    maxPoints += 2;
     const de = f.debtToEquity;
-    const dePass = de !== null && de <= 0.6;
+    const dePass = de !== null && de !== undefined && de <= 0.6;
     if (dePass) points += 2;
-    else if (de !== null && de <= 1.1) points += 1;
+    else if (de !== null && de !== undefined && de <= 1.1) points += 1;
     checks.push({
-      label: `D/E Ratio (${de !== null ? de.toFixed(2) : "N/A"})`,
+      label: `D/E Ratio (${de !== null && de !== undefined ? de.toFixed(2) : "N/A"})`,
       passed: dePass,
       note: dePass ? "Conservative leverage (<=0.6)" : "Elevated leverage",
     });
-  }
 
-  // 4. Cash Flow / Dividend Discipline
-  maxPoints += 2;
-  const cfPass = isFin ? (f.pe ?? 99) < 30 : (f.fcfCr ?? 0) > 0;
-  if (cfPass) points += 2;
-  checks.push({
-    label: isFin ? "Valuation Discipline" : "Free Cash Flow",
-    passed: cfPass,
-    note: isFin
-      ? cfPass
-        ? "Reasonable earnings multiple"
-        : "Rich earnings multiple"
-      : cfPass
-      ? `Positive FCF (₹${f.fcfCr?.toLocaleString("en-IN")} Cr)`
-      : "Negative or unavailable FCF",
-  });
+    // 4. Free Cash Flow
+    maxPoints += 2;
+    const cfPass = (f.fcfCr ?? 0) > 0;
+    if (cfPass) points += 2;
+    checks.push({
+      label: "Free Cash Flow (3Y Norm)",
+      passed: cfPass,
+      note: cfPass
+        ? `Positive FCF (₹${Math.round(f.fcfCr).toLocaleString("en-IN")} Cr)`
+        : "Negative or unavailable FCF",
+    });
+  }
 
   const scoreOutOf10 = Number(((points / maxPoints) * 10).toFixed(1));
   const tier =
@@ -246,15 +401,54 @@ export function computeQualityAssessment(stock) {
   return { score: scoreOutOf10, tier, checks };
 }
 
-export function analyzeStock(stock, universeMap = {}, weights = DEFAULT_WEIGHTS, settings = DEFAULT_SETTINGS) {
+/**
+ * Sanity Gate: flags unadjusted split/bonus divergence (>15% price/eps vs pe)
+ * and quarterly-vs-annual PAT mismatches.
+ */
+export function validateFundamentals(stock) {
+  const warnings = [];
   const f = stock.fundamentals || {};
+  if (stock.price && f.eps && f.eps > 0 && f.pe && f.pe > 0) {
+    const impliedPe = stock.price / f.eps;
+    const diffPct = Math.abs(impliedPe - f.pe) / f.pe;
+    if (diffPct > 0.15) {
+      warnings.push(
+        `Possible unadjusted corporate action: Price/EPS (${impliedPe.toFixed(1)}x) diverges >15% from reported P/E (${f.pe.toFixed(1)}x).`
+      );
+    }
+  }
+  const q = stock.quarterlyHistory || [];
+  const a = stock.annualHistory || [];
+  if (q.length === 4 && a.length > 0) {
+    const qSum = q.reduce((s, r) => s + (r.netProfitCr || 0), 0);
+    const annPat = a[a.length - 1]?.netProfitCr;
+    if (annPat && Math.abs(qSum - annPat) / Math.max(Math.abs(annPat), 1) > 0.1) {
+      warnings.push(
+        `Quarterly PAT sum (₹${Math.round(qSum).toLocaleString("en-IN")} Cr) differs from annual PAT (₹${Math.round(annPat).toLocaleString("en-IN")} Cr).`
+      );
+    }
+  }
+  return warnings;
+}
+
+export function analyzeStock(
+  stock,
+  peerStocks = [],
+  weights = DEFAULT_WEIGHTS,
+  settings = DEFAULT_SETTINGS
+) {
+  const f = stock.fundamentals || {};
+  const isFin = isFinancialCompany(stock);
   const graham = computeGrahamNumber(f.eps, f.bvps);
   const dcf = computeIntrinsicDcf(stock);
 
-  // Blended intrinsic value (use DCF + Graham when both exist, else whichever is valid)
+  // Remove 40% Graham Number blend on asset-light compounders (PB > 4 or ROCE > 25%) and all financials
+  const isAssetLightCompounder = (f.pb ?? 0) > 4 || (f.rocePct ?? 0) > 25;
   let blendedIntrinsic = null;
-  if (graham && dcf.value) {
-    blendedIntrinsic = Number(((graham * 0.4 + dcf.value * 0.6)).toFixed(2));
+  if (isFin || isAssetLightCompounder) {
+    blendedIntrinsic = dcf.value || graham || null;
+  } else if (graham && dcf.value) {
+    blendedIntrinsic = Number((graham * 0.25 + dcf.value * 0.75).toFixed(2));
   } else {
     blendedIntrinsic = dcf.value || graham || null;
   }
@@ -262,16 +456,15 @@ export function analyzeStock(stock, universeMap = {}, weights = DEFAULT_WEIGHTS,
   const mosGraham = computeMarginOfSafety(graham, stock.price);
   const mosDcf = computeMarginOfSafety(dcf.value, stock.price);
   const mosBlended = computeMarginOfSafety(blendedIntrinsic, stock.price);
-
   const quality = computeQualityAssessment(stock);
+  const sanityWarnings = validateFundamentals(stock);
 
-  // Sub-scores (0 to 100)
   // 1. Valuation score
   let valScore = 50;
   if (mosBlended !== null) {
-    valScore = clamp(55 + mosBlended * 1.1, 15, 98);
+    valScore = clamp(58 + mosBlended * 1.05, 15, 98);
   } else if (f.pe) {
-    valScore = clamp(90 - f.pe * 1.3, 15, 90);
+    valScore = clamp(90 - f.pe * 1.2, 15, 90);
   }
 
   // 2. Quality score
@@ -282,32 +475,59 @@ export function analyzeStock(stock, universeMap = {}, weights = DEFAULT_WEIGHTS,
   const epsG = f.earningsGrowthPct ?? revG;
   const growthScore = clamp(45 + revG * 1.4 + epsG * 1.1, 15, 98);
 
-  // 4. Sentiment score
+  // 4. Sentiment score (responsive to bullishThreshold setting)
   const sentRaw = stock.sentiment?.score ?? 0;
-  const sentScore = clamp(50 + sentRaw * 45, 10, 95);
+  const bullThresh = Math.max(0.05, settings.bullishThreshold ?? 0.25);
+  const sentScore = clamp(50 + (sentRaw / bullThresh) * 18, 10, 95);
   let sentimentLabel = "Neutral";
-  if (sentRaw >= settings.bullishThreshold) sentimentLabel = "Bullish";
-  else if (sentRaw <= settings.bearishThreshold) sentimentLabel = "Bearish";
+  if (sentRaw >= bullThresh) sentimentLabel = "Bullish";
+  else if (sentRaw <= -(bullThresh)) sentimentLabel = "Bearish";
 
   // 5. Dividends score
   const divY = f.dividendYieldPct ?? 0;
   const divScore = clamp(30 + divY * 22, 25, 95);
 
-  // 6. Peer Rank score
-  const peerSymbols = (stock.peers || []).filter((s) => universeMap[s]);
+  // 6. Peer Rank score (sector-appropriate multiple)
   let peerRankScore = 60;
-  if (peerSymbols.length > 0 && f.pe) {
-    const peerPes = peerSymbols
-      .map((s) => universeMap[s].fundamentals?.pe)
-      .filter((v) => typeof v === "number" && v > 0);
-    if (peerPes.length > 0) {
-      const avgPeerPe = peerPes.reduce((a, b) => a + b, 0) / peerPes.length;
-      const peDiffPct = ((avgPeerPe - f.pe) / avgPeerPe) * 100;
-      peerRankScore = clamp(60 + peDiffPct * 0.9, 20, 95);
+  const peersOnly = (Array.isArray(peerStocks) ? peerStocks : []).filter(
+    (p) => p && p.symbol !== stock.symbol
+  );
+  if (peersOnly.length > 0) {
+    const isCyclical = /energy|oil|telecom|construction|metals|utilities/i.test(
+      `${stock.macroSector || ""} ${stock.sector || ""}`
+    );
+    if (isFin && f.pb && f.roePct) {
+      const selfRatio = f.pb / Math.max(f.roePct, 1);
+      const peerRatios = peersOnly
+        .map((p) =>
+          p.fundamentals?.pb && p.fundamentals?.roePct
+            ? p.fundamentals.pb / Math.max(p.fundamentals.roePct, 1)
+            : null
+        )
+        .filter((v) => v !== null);
+      if (peerRatios.length > 0) {
+        const avg = peerRatios.reduce((a, b) => a + b, 0) / peerRatios.length;
+        peerRankScore = clamp(60 + ((avg - selfRatio) / avg) * 90, 20, 95);
+      }
+    } else if (isCyclical && f.evToEbitda) {
+      const peerEv = peersOnly
+        .map((p) => p.fundamentals?.evToEbitda)
+        .filter((v) => typeof v === "number" && v > 0);
+      if (peerEv.length > 0) {
+        const avg = peerEv.reduce((a, b) => a + b, 0) / peerEv.length;
+        peerRankScore = clamp(60 + ((avg - f.evToEbitda) / avg) * 90, 20, 95);
+      }
+    } else if (f.pe) {
+      const peerPes = peersOnly
+        .map((p) => p.fundamentals?.pe)
+        .filter((v) => typeof v === "number" && v > 0);
+      if (peerPes.length > 0) {
+        const avg = peerPes.reduce((a, b) => a + b, 0) / peerPes.length;
+        peerRankScore = clamp(60 + ((avg - f.pe) / avg) * 90, 20, 95);
+      }
     }
   }
 
-  // Normalize weights
   const wSum =
     (weights.valuation || 0) +
       (weights.quality || 0) +
@@ -331,27 +551,26 @@ export function analyzeStock(stock, universeMap = {}, weights = DEFAULT_WEIGHTS,
   else if (totalScore >= 64) rating = "BUY";
   else if (totalScore < 45) rating = "SELL";
 
-  // Factual strengths & risks
   const strengths = [];
   const risks = [];
-
   if (quality.score >= 7.5) strengths.push(`High quality fundamentals (${quality.score}/10)`);
   if (f.roePct !== null && f.roePct >= 18) strengths.push(`Strong ROE at ${f.roePct.toFixed(1)}%`);
   if (mosBlended !== null && mosBlended >= 10)
-    strengths.push(`Trading at ${mosBlended}% Margin of Safety vs. intrinsic value`);
+    strengths.push(`${mosBlended}% upside vs. intrinsic value estimate`);
   if ((f.revenueGrowthPct ?? 0) >= 12)
     strengths.push(`Healthy revenue growth (${f.revenueGrowthPct.toFixed(1)}% YoY)`);
   if ((f.dividendYieldPct ?? 0) >= 1.5)
     strengths.push(`Attractive dividend yield (${f.dividendYieldPct.toFixed(2)}%)`);
-  if (strengths.length === 0) strengths.push("Established large-cap market presence");
+  if (strengths.length === 0) strengths.push("Established NSE/BSE listed franchise");
 
-  if (mosBlended !== null && mosBlended < 0)
-    risks.push(`Trading ${Math.abs(mosBlended)}% above blended intrinsic estimate`);
-  if (!stock.isFinancial && f.debtToEquity !== null && f.debtToEquity > 0.7)
+  if (mosBlended !== null && mosBlended < -10)
+    risks.push(`Trading ${Math.abs(mosBlended)}% above intrinsic value estimate`);
+  if (!isFin && f.debtToEquity !== null && f.debtToEquity > 0.7)
     risks.push(`Elevated Debt-to-Equity (${f.debtToEquity.toFixed(2)}x)`);
   if (f.pe !== null && f.pe > 35) risks.push(`Rich trailing P/E multiple (${f.pe.toFixed(1)}x)`);
-  if (sentRaw <= settings.bearishThreshold) risks.push("Near-term negative news sentiment");
+  if (sentRaw <= -bullThresh) risks.push("Near-term negative news sentiment");
   if ((f.revenueGrowthPct ?? 10) < 5) risks.push("Modest top-line revenue growth");
+  if (sanityWarnings.length > 0) risks.push(sanityWarnings[0]);
   if (risks.length === 0) risks.push("Normal equity market & sector cyclicality");
 
   return {
@@ -364,6 +583,7 @@ export function analyzeStock(stock, universeMap = {}, weights = DEFAULT_WEIGHTS,
     mosBlended,
     quality,
     sentimentLabel,
+    sanityWarnings,
     subScores: {
       valuation: Math.round(valScore),
       quality: Math.round(qualScore),

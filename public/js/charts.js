@@ -1,4 +1,4 @@
-// Pure SVG Charting Library (Zero external dependencies, crisp at any DPI)
+// Pure SVG Charting Library (Aligned dual-axis baselines, Annual Combo Revenue+PAT, Explicit Legends)
 
 function fmtCr(val) {
   if (val === null || val === undefined) return "N/A";
@@ -10,7 +10,6 @@ function fmtCr(val) {
 
 export function renderSentimentGauge(container, score = 0, bullishThresh = 0.25, bearishThresh = -0.25) {
   const clamped = Math.max(-1, Math.min(1, score));
-  // Map -1..+1 to -90deg..+90deg
   const angleDeg = clamped * 90;
   const rad = ((angleDeg - 90) * Math.PI) / 180;
   const cx = 120;
@@ -29,7 +28,6 @@ export function renderSentimentGauge(container, score = 0, bullishThresh = 0.25,
     color = "#EF4444";
   }
 
-  // Arc helper for semi-circle segments
   const arcPath = (startDeg, endDeg, rOuter, rInner) => {
     const toRad = (d) => ((d - 180) * Math.PI) / 180;
     const x1 = cx + rOuter * Math.cos(toRad(startDeg));
@@ -64,7 +62,7 @@ export function renderSentimentGauge(container, score = 0, bullishThresh = 0.25,
   `;
 }
 
-export function renderAnnualChart(container, history = [], chartType = "bar") {
+export function renderAnnualChart(container, history = [], chartType = "combo") {
   if (!history || history.length === 0) {
     container.innerHTML = `<div class="chart-empty">No annual financial history available.</div>`;
     return;
@@ -72,18 +70,24 @@ export function renderAnnualChart(container, history = [], chartType = "bar") {
 
   const w = 440;
   const h = 190;
-  const pad = { top: 20, right: 16, bottom: 28, left: 54 };
+  const pad = { top: 20, right: 48, bottom: 28, left: 54 };
   const innerW = w - pad.left - pad.right;
   const innerH = h - pad.top - pad.bottom;
 
-  const vals = history.map((d) => d.revenueCr || 0);
-  const maxVal = Math.max(...vals, 1) * 1.12;
+  const revs = history.map((d) => Math.max(0, d.revenueCr || 0));
+  const maxRev = Math.max(...revs, 1) * 1.12;
+  const pats = history.map((d) => d.netProfitCr || 0);
+  const maxPat = Math.max(...pats, 1) * 1.15;
+  const minPat = Math.min(0, ...pats);
+  const spanPat = maxPat - minPat || 1;
+
   const stepX = innerW / history.length;
   const barW = Math.min(28, stepX * 0.56);
 
-  const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => ({
+  const yTicks = [0, 0.5, 1].map((t) => ({
     y: pad.top + innerH * (1 - t),
-    label: fmtCr(Math.round(maxVal * t)).replace("₹", ""),
+    revLabel: fmtCr(Math.round(maxRev * t)).replace("₹", ""),
+    patLabel: fmtCr(Math.round(minPat + spanPat * t)).replace("₹", ""),
   }));
 
   let seriesSvg = "";
@@ -91,14 +95,14 @@ export function renderAnnualChart(container, history = [], chartType = "bar") {
     const pts = history
       .map((d, i) => {
         const x = pad.left + i * stepX + stepX / 2;
-        const y = pad.top + innerH - ((d.revenueCr || 0) / maxVal) * innerH;
+        const y = pad.top + innerH - ((d.revenueCr || 0) / maxRev) * innerH;
         return `${x.toFixed(1)},${y.toFixed(1)}`;
       })
       .join(" ");
     seriesSvg += `<polyline fill="none" stroke="#2DD4BF" stroke-width="2.5" points="${pts}" />`;
     history.forEach((d, i) => {
       const x = pad.left + i * stepX + stepX / 2;
-      const y = pad.top + innerH - ((d.revenueCr || 0) / maxVal) * innerH;
+      const y = pad.top + innerH - ((d.revenueCr || 0) / maxRev) * innerH;
       seriesSvg += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="#14B8A6" stroke="#0B1117" stroke-width="1.5">
         <title>${d.period}: Revenue ${fmtCr(d.revenueCr)} | Net Profit ${fmtCr(d.netProfitCr)}</title>
       </circle>`;
@@ -106,13 +110,29 @@ export function renderAnnualChart(container, history = [], chartType = "bar") {
   } else {
     history.forEach((d, i) => {
       const val = Math.max(0, d.revenueCr || 0);
-      const bh = (val / maxVal) * innerH;
+      const bh = (val / maxRev) * innerH;
       const x = pad.left + i * stepX + (stepX - barW) / 2;
       const y = pad.top + innerH - bh;
       seriesSvg += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="3" fill="url(#revGrad)">
         <title>${d.period}: Revenue ${fmtCr(d.revenueCr)} | Net Profit ${fmtCr(d.netProfitCr)}</title>
       </rect>`;
     });
+
+    if (chartType === "combo") {
+      const patPts = history.map((d, i) => {
+        const x = pad.left + i * stepX + stepX / 2;
+        const y = pad.top + ((maxPat - (d.netProfitCr || 0)) / spanPat) * innerH;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      });
+      seriesSvg += `<polyline fill="none" stroke="#F59E0B" stroke-width="2.2" points="${patPts.join(" ")}" />`;
+      patPts.forEach((pt, i) => {
+        const [cx, cy] = pt.split(",");
+        const d = history[i];
+        seriesSvg += `<circle cx="${cx}" cy="${cy}" r="3.6" fill="#F59E0B" stroke="#0B1117" stroke-width="1.5">
+          <title>${d.period}: Net Profit ${fmtCr(d.netProfitCr)}</title>
+        </circle>`;
+      });
+    }
   }
 
   const xLabels = history
@@ -126,13 +146,14 @@ export function renderAnnualChart(container, history = [], chartType = "bar") {
     .map(
       (t) => `
       <line x1="${pad.left}" y1="${t.y.toFixed(1)}" x2="${w - pad.right}" y2="${t.y.toFixed(1)}" stroke="#1E293B" stroke-dasharray="3 3" />
-      <text x="${pad.left - 6}" y="${(t.y + 3).toFixed(1)}" text-anchor="end" fill="#64748B" font-size="9.5" font-family="JetBrains Mono, monospace">${t.label}</text>
+      <text x="${pad.left - 6}" y="${(t.y + 3).toFixed(1)}" text-anchor="end" fill="#64748B" font-size="9.5" font-family="JetBrains Mono, monospace">${t.revLabel}</text>
+      ${chartType === "combo" ? `<text x="${w - pad.right + 6}" y="${(t.y + 3).toFixed(1)}" text-anchor="start" fill="#F59E0B" font-size="9.5" font-family="JetBrains Mono, monospace">${t.patLabel}</text>` : ""}
     `
     )
     .join("");
 
   container.innerHTML = `
-    <svg viewBox="0 0 ${w} ${h}" class="chart-svg" role="img" aria-label="Annual Revenue History">
+    <svg viewBox="0 0 ${w} ${h}" class="chart-svg" role="img" aria-label="Annual Revenue and Net Profit History">
       <defs>
         <linearGradient id="revGrad" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="#2DD4BF" />
@@ -143,6 +164,10 @@ export function renderAnnualChart(container, history = [], chartType = "bar") {
       ${seriesSvg}
       ${xLabels}
     </svg>
+    <div class="chart-legend">
+      <span><i style="background:#2DD4BF"></i> Revenue (₹ Cr)</span>
+      ${chartType === "combo" ? `<span><i style="background:#F59E0B"></i> Net Profit (₹ Cr)</span>` : ""}
+    </div>
   `;
 }
 
@@ -159,16 +184,32 @@ export function renderQuarterlyChart(container, quarterly = [], chartType = "com
   const innerH = h - pad.top - pad.bottom;
 
   const profits = quarterly.map((d) => d.netProfitCr || 0);
-  const maxP = Math.max(...profits.map(Math.abs), 1) * 1.15;
-  const minP = Math.min(0, ...profits);
-  const spanP = maxP - minP || 1;
-
   const margins = quarterly.map((d) => d.netMarginPct ?? 0);
-  const maxM = Math.max(...margins, 10) * 1.2;
-  const minM = Math.min(0, ...margins);
-  const spanM = maxM - minM || 1;
 
-  const zeroY = pad.top + ((maxP - 0) / spanP) * innerH;
+  // Align 0 and 0% baselines proportionally when negative values exist
+  const maxP = Math.max(...profits, 1) * 1.15;
+  const minP = Math.min(0, ...profits) * 1.15;
+  const maxM = Math.max(...margins, 5) * 1.2;
+  const minM = Math.min(0, ...margins) * 1.2;
+
+  const negRatio = Math.max(
+    minP < 0 ? Math.abs(minP) / (maxP - minP || 1) : 0,
+    minM < 0 ? Math.abs(minM) / (maxM - minM || 1) : 0
+  );
+  const zeroY = pad.top + innerH * (1 - negRatio);
+  const posH = zeroY - pad.top;
+  const negH = pad.top + innerH - zeroY;
+
+  const yForP = (val) =>
+    val >= 0
+      ? zeroY - (val / maxP) * posH
+      : zeroY + (Math.abs(val) / Math.max(Math.abs(minP), 1)) * negH;
+
+  const yForM = (val) =>
+    val >= 0
+      ? zeroY - (val / maxM) * posH
+      : zeroY + (Math.abs(val) / Math.max(Math.abs(minM), 1)) * negH;
+
   const stepX = innerW / quarterly.length;
   const barW = Math.min(26, stepX * 0.5);
 
@@ -178,7 +219,7 @@ export function renderQuarterlyChart(container, quarterly = [], chartType = "com
   quarterly.forEach((d, i) => {
     const p = d.netProfitCr || 0;
     const xCenter = pad.left + i * stepX + stepX / 2;
-    const pY = pad.top + ((maxP - p) / spanP) * innerH;
+    const pY = yForP(p);
     const barH = Math.abs(zeroY - pY);
     const barY = p >= 0 ? pY : zeroY;
     const fill = p >= 0 ? "#10B981" : "#EF4444";
@@ -190,8 +231,7 @@ export function renderQuarterlyChart(container, quarterly = [], chartType = "com
     }
 
     const m = d.netMarginPct ?? 0;
-    const mY = pad.top + ((maxM - m) / spanM) * innerH;
-    linePts.push(`${xCenter.toFixed(1)},${mY.toFixed(1)}`);
+    linePts.push(`${xCenter.toFixed(1)},${yForM(m).toFixed(1)}`);
   });
 
   const lineSvg =
@@ -216,24 +256,38 @@ export function renderQuarterlyChart(container, quarterly = [], chartType = "com
     })
     .join("");
 
-  const yTicks = [0, 0.5, 1].map((t) => {
-    const val = minP + spanP * t;
-    const y = pad.top + innerH * (1 - t);
-    const mVal = minM + spanM * t;
-    return `
-      <line x1="${pad.left}" y1="${y.toFixed(1)}" x2="${w - pad.right}" y2="${y.toFixed(1)}" stroke="#1E293B" stroke-dasharray="3 3" />
-      <text x="${pad.left - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" fill="#64748B" font-size="9.5" font-family="JetBrains Mono, monospace">${fmtCr(Math.round(val)).replace("₹", "")}</text>
-      <text x="${w - pad.right + 6}" y="${(y + 3).toFixed(1)}" text-anchor="start" fill="#F59E0B" font-size="9.5" font-family="JetBrains Mono, monospace">${mVal.toFixed(0)}%</text>
-    `;
-  }).join("");
+  const refLines = [
+    { y: pad.top, pText: fmtCr(Math.round(maxP)).replace("₹", ""), mText: `${maxM.toFixed(0)}%` },
+    { y: zeroY, pText: "0", mText: "0%" },
+  ];
+  if (negRatio > 0.02) {
+    refLines.push({
+      y: pad.top + innerH,
+      pText: fmtCr(Math.round(minP)).replace("₹", ""),
+      mText: `${minM.toFixed(0)}%`,
+    });
+  }
+
+  const gridSvg = refLines
+    .map(
+      (r) => `
+      <line x1="${pad.left}" y1="${r.y.toFixed(1)}" x2="${w - pad.right}" y2="${r.y.toFixed(1)}" stroke="${r.pText === "0" ? "#334155" : "#1E293B"}" ${r.pText === "0" ? "" : 'stroke-dasharray="3 3"'} />
+      <text x="${pad.left - 6}" y="${(r.y + 3).toFixed(1)}" text-anchor="end" fill="#64748B" font-size="9.5" font-family="JetBrains Mono, monospace">${r.pText}</text>
+      <text x="${w - pad.right + 6}" y="${(r.y + 3).toFixed(1)}" text-anchor="start" fill="#F59E0B" font-size="9.5" font-family="JetBrains Mono, monospace">${r.mText}</text>
+    `
+    )
+    .join("");
 
   container.innerHTML = `
     <svg viewBox="0 0 ${w} ${h}" class="chart-svg" role="img" aria-label="Quarterly Net Profit and Margin">
-      ${yTicks}
-      <line x1="${pad.left}" y1="${zeroY.toFixed(1)}" x2="${w - pad.right}" y2="${zeroY.toFixed(1)}" stroke="#334155" />
+      ${gridSvg}
       ${barsSvg}
       ${lineSvg}
       ${xLabels}
     </svg>
+    <div class="chart-legend">
+      <span><i style="background:#10B981"></i> Net Profit (₹ Cr)</span>
+      <span><i style="background:#F59E0B"></i> Net Margin (%)</span>
+    </div>
   `;
 }

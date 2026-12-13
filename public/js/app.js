@@ -2,38 +2,48 @@ import { REFERENCE_STOCKS, getSnapshotStock } from "./data.js";
 import {
   DEFAULT_WEIGHTS,
   DEFAULT_SETTINGS,
-  fuzzyMatchStocks,
+  searchMasterUniverse,
+  resolveSearchAction,
+  selectSectorPeers,
   analyzeStock,
 } from "./engine.js";
 import { renderSentimentGauge, renderAnnualChart, renderQuarterlyChart } from "./charts.js";
 import { exportCsv, exportHtmlReport, triggerPdfReport } from "./exports.js";
 
 const STORAGE_KEYS = {
-  WEIGHTS: "iea_weights_v1",
-  SETTINGS: "iea_settings_v1",
-  HISTORY: "iea_history_v1",
-  CACHE: "iea_live_cache_v1",
+  WEIGHTS: "iea_weights_v2",
+  SETTINGS: "iea_settings_v2",
+  MODULES: "iea_modules_v2",
+  HISTORY: "iea_history_v2",
+  CACHE: "iea_live_cache_v2",
 };
 
+const DEFAULT_MODULES = {
+  sentiment: true,
+  valuation: true,
+  quality: true,
+  history: true,
+  dividends: true,
+  peers: true,
+};
+
+const params = new URLSearchParams(window.location.search);
+
 const state = {
-  activeSymbol: "TATAMOTORS.NS",
-  activeTab: "dashboard",
+  activeSymbol: (params.get("symbol") || "TMCV.NS").toUpperCase(),
+  activeTab: params.get("tab") || "dashboard",
   viewMode: "full",
   chartRange: "5",
   chartType: "combo",
   weights: loadJson(STORAGE_KEYS.WEIGHTS, { ...DEFAULT_WEIGHTS }),
   settings: loadJson(STORAGE_KEYS.SETTINGS, { ...DEFAULT_SETTINGS }),
-  modules: {
-    sentiment: true,
-    valuation: true,
-    quality: true,
-    history: true,
-    dividends: true,
-    peers: true,
-  },
+  modules: loadJson(STORAGE_KEYS.MODULES, { ...DEFAULT_MODULES }),
+  masterUniverse: [],
   currentStock: null,
   currentAnalysis: null,
   currentPeers: [],
+  screenerSort: { key: "score", dir: -1 },
+  dropdownIndex: -1,
 };
 
 function loadJson(key, fallback) {
@@ -49,7 +59,25 @@ function saveJson(key, val) {
   try {
     localStorage.setItem(key, JSON.stringify(val));
   } catch {
-    // ignore storage quota errors
+    // ignore quota errors
+  }
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeHttpUrl(rawUrl) {
+  try {
+    const u = new URL((rawUrl || "").trim());
+    return u.protocol === "https:" || u.protocol === "http:" ? u.toString() : "";
+  } catch {
+    return "";
   }
 }
 
@@ -58,7 +86,41 @@ function fmtInr(val) {
   return `₹${Number(val).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-// Fetch live data from Netlify Function with TTL cache, falling back cleanly to verified snapshot
+function syncUrlState() {
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set("symbol", state.activeSymbol);
+    url.searchParams.set("tab", state.activeTab);
+    window.history.replaceState({}, "", url.toString());
+  } catch {
+    // ignore history errors
+  }
+}
+
+async function loadMasterUniverse() {
+  try {
+    const res = await fetch("/data/nse_bse_master.json");
+    if (res.ok) {
+      state.masterUniverse = await res.json();
+      return;
+    }
+  } catch {
+    // fallback below
+  }
+  state.masterUniverse = Object.values(REFERENCE_STOCKS).map((s) => ({
+    nseSymbol: s.symbol.replace(/\.(NS|BO)$/i, ""),
+    primaryTicker: s.symbol,
+    isin: s.isin,
+    name: s.name,
+    macroSector: s.macroSector,
+    sector: s.sector,
+    industry: s.industry,
+    basicIndustry: s.basicIndustry,
+    marketCapCr: s.marketCapCr,
+    aliases: [],
+  }));
+}
+
 async function fetchStockData(symbol) {
   const sym = symbol.toUpperCase();
   const cacheMap = loadJson(STORAGE_KEYS.CACHE, {});
@@ -71,101 +133,149 @@ async function fetchStockData(symbol) {
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5500);
-    const res = await fetch(`/.netlify/functions/analyze?symbol=${encodeURIComponent(sym)}`, {
-      signal: controller.signal,
-    });
+    const timer = setTimeout(() => controller.abort(), 12000);
+    const res = await fetch(
+      `/.netlify/functions/analyze?symbol=${encodeURIComponent(sym)}&withPeers=1`,
+      { signal: controller.signal }
+    );
     clearTimeout(timer);
 
     if (res.ok) {
       const liveData = await res.json();
       if (liveData && liveData.price) {
-        // Merge peer list from reference universe if available
-        if (REFERENCE_STOCKS[sym]) {
-          liveData.peers = REFERENCE_STOCKS[sym].peers;
-          liveData.isFinancial = REFERENCE_STOCKS[sym].isFinancial;
-          if (!liveData.fundamentals.rocePct) {
-            liveData.fundamentals.rocePct = REFERENCE_STOCKS[sym].fundamentals.rocePct;
-          }
-        }
         cacheMap[sym] = { savedAt: Date.now(), data: liveData };
         saveJson(STORAGE_KEYS.CACHE, cacheMap);
         return liveData;
       }
     }
   } catch {
-    // Live Netlify endpoint unavailable (e.g. offline static preview) -> fallback below
+    // Fall through to snapshot check
   }
 
   const snap = getSnapshotStock(sym);
   if (snap) return snap;
-  throw new Error(`No data found for ${sym}`);
+  throw new Error(`Live API unavailable and no verified snapshot exists for ${sym}.`);
+}
+
+function showDashboardError(symbol, errMsg) {
+  state.currentStock = null;
+  state.currentAnalysis = null;
+  state.currentPeers = [];
+
+  document.getElementById("dashboardErrorCard").classList.remove("hidden");
+  document.getElementById("errorTitle").textContent = `Could not load ${symbol}`;
+  document.getElementById("errorMessage").textContent = errMsg;
+
+  document.getElementById("stockTitle").textContent = symbol;
+  document.getElementById("stockSymbolBadge").textContent = symbol;
+  document.getElementById("stockSectorBadge").textContent = "--";
+  document.getElementById("stockMetaLine").textContent = "Data unavailable";
+  document.getElementById("stockPriceHero").textContent = "--";
+  document.getElementById("stockChangeHero").textContent = "--";
+  document.getElementById("recBadge").textContent = "--";
+  document.getElementById("recBadge").className = "rec-badge hold";
+  document.getElementById("recScore").textContent = "Score: --/100";
+  document.getElementById("recStrengths").innerHTML = "";
+  document.getElementById("recRisks").innerHTML = "";
+  document.getElementById("peerTableBody").innerHTML = "";
 }
 
 async function loadAndRenderSymbol(symbol, matchNote = "") {
   const badge = document.getElementById("dataSourceBadge");
   const badgeText = document.getElementById("dataSourceText");
-  badgeText.textContent = "Fetching...";
+  document.getElementById("dashboardErrorCard").classList.add("hidden");
+  badgeText.textContent = "Fetching live...";
   badge.classList.remove("live");
 
   try {
     const stock = await fetchStockData(symbol);
     state.activeSymbol = stock.symbol;
     state.currentStock = stock;
+    syncUrlState();
 
     const isLive = stock.meta?.source === "live";
     badge.classList.toggle("live", isLive);
-    badgeText.textContent = isLive ? "Live: Yahoo Finance (NSE/BSE)" : "Snapshot Mode (FY25)";
+    badgeText.textContent = isLive
+      ? `Live: ${stock.meta.provider?.split("+")[0]?.trim() || "NSE/BSE"}`
+      : "Snapshot Mode (Post-2025)";
     document.getElementById("drawerConnTitle").textContent = isLive
-      ? "Connected: Netlify Live API"
+      ? `Connected: ${stock.meta.provider}`
       : "Offline / Reference Snapshot Mode";
     document.getElementById("drawerConnSub").textContent = isLive
       ? `Last fetched: ${new Date(stock.meta.fetchedAt).toLocaleTimeString("en-IN")}`
-      : "Deploy to Netlify to enable live Yahoo Finance & Google News RSS feeds.";
+      : "Deploy to Netlify for live NSE/BSE & Google News India feeds.";
 
-    if (matchNote) {
-      document.getElementById("matchBannerText").textContent = matchNote;
-    } else {
-      document.getElementById("matchBannerText").textContent = `Showing ${stock.name} (${stock.symbol})`;
-    }
+    document.getElementById("matchBannerText").textContent =
+      matchNote || `Showing ${stock.name} (${stock.symbol})`;
 
     recomputeAndRender();
     recordHistory(state.currentAnalysis);
   } catch (err) {
-    document.getElementById("matchBannerText").textContent = `Error: ${err.message}`;
-    badgeText.textContent = "Error";
+    document.getElementById("matchBannerText").textContent = `Error loading ${symbol}`;
+    badgeText.textContent = "Unavailable";
+    showDashboardError(symbol, err.message);
   }
+}
+
+function getPeerPoolForStock(stock) {
+  // Prefer synchronous live batched peers returned by analyze.mjs?withPeers=1
+  if (Array.isArray(stock.peersData) && stock.peersData.length > 0) {
+    return stock.peersData;
+  }
+  // Otherwise use SEBI 4-tier Basic Industry peer selection from snapshot universe
+  if (stock.meta?.source === "live") {
+    return [];
+  }
+  const snapList = Object.keys(REFERENCE_STOCKS).map((k) => getSnapshotStock(k));
+  const { peers } = selectSectorPeers(stock, snapList.map((s) => ({ ...s, primaryTicker: s.symbol })), 4);
+  return peers;
 }
 
 function recomputeAndRender() {
   if (!state.currentStock) return;
   const stock = state.currentStock;
-  const analysis = analyzeStock(stock, REFERENCE_STOCKS, state.weights, state.settings);
+  const peersOnly = getPeerPoolForStock(stock);
+
+  const analysis = analyzeStock(stock, peersOnly, state.weights, state.settings);
   state.currentAnalysis = analysis;
 
-  // Compute peers
-  const peerSymbols = stock.peers || Object.keys(REFERENCE_STOCKS).filter((s) => s !== stock.symbol).slice(0, 3);
-  const peerList = [stock, ...peerSymbols.map((s) => getSnapshotStock(s)).filter(Boolean)];
-  state.currentPeers = peerList.map((p) =>
-    p.symbol === stock.symbol ? analysis : analyzeStock(p, REFERENCE_STOCKS, state.weights, state.settings)
+  const peerRows = [stock, ...peersOnly].map((p) =>
+    p.symbol === stock.symbol ? analysis : analyzeStock(p, [stock, ...peersOnly], state.weights, state.settings)
   );
+  state.currentPeers = peerRows;
 
-  renderDashboard(analysis, state.currentPeers);
-  renderPeersTab(state.currentPeers);
+  renderDashboard(analysis, peerRows);
+  renderPeersTab(peerRows);
   document.getElementById("reportActiveSym").textContent = stock.symbol;
+}
+
+function renderChartsOnly() {
+  if (!state.currentStock) return;
+  const s = state.currentStock;
+  let ann = s.annualHistory || [];
+  let qtr = s.quarterlyHistory || [];
+
+  if (state.chartRange === "3") {
+    ann = ann.slice(-3);
+    qtr = qtr.slice(-3);
+  } else if (state.chartRange === "5") {
+    ann = ann.slice(-5);
+  }
+
+  renderAnnualChart(document.getElementById("annualChartBox"), ann, state.chartType);
+  renderQuarterlyChart(document.getElementById("quarterlyChartBox"), qtr, state.chartType);
 }
 
 function renderDashboard(analysis, peerRows) {
   const s = analysis.stock;
   const f = s.fundamentals || {};
 
-  // Header
   document.getElementById("stockTitle").textContent = s.name;
   document.getElementById("stockSymbolBadge").textContent = s.symbol;
-  document.getElementById("stockSectorBadge").textContent = s.sector || "Equities";
+  document.getElementById("stockSectorBadge").textContent = s.basicIndustry || s.sector || "Equities";
   const mcapText = s.marketCapCr ? `₹${s.marketCapCr.toLocaleString("en-IN")} Cr` : "N/A";
   const rangeText = s.low52W && s.high52W ? `${fmtInr(s.low52W)} – ${fmtInr(s.high52W)}` : "N/A";
-  document.getElementById("stockMetaLine").textContent = `${s.meta?.exchange || "NSE"} • Market Cap: ${mcapText} • 52W Range: ${rangeText}`;
+  document.getElementById("stockMetaLine").textContent = `${s.meta?.exchange || "NSE"} • ${s.industry || s.sector} • Market Cap: ${mcapText} • 52W: ${rangeText}`;
 
   document.getElementById("stockPriceHero").textContent = fmtInr(s.price);
   const chgEl = document.getElementById("stockChangeHero");
@@ -173,47 +283,48 @@ function renderDashboard(analysis, peerRows) {
   chgEl.textContent = `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`;
   chgEl.className = `price-change mono ${chg >= 0 ? "positive" : "negative"}`;
 
-  // Recommendation
   const badge = document.getElementById("recBadge");
   badge.textContent = analysis.rating;
   badge.className = `rec-badge ${analysis.rating.toLowerCase().replace(/\s+/g, "-")}`;
   document.getElementById("recScore").textContent = `Score: ${analysis.totalScore}/100`;
 
   document.getElementById("recStrengths").innerHTML = analysis.strengths
-    .map((t) => `<li>${t}</li>`)
+    .map((t) => `<li>${escapeHtml(t)}</li>`)
     .join("");
   document.getElementById("recRisks").innerHTML = analysis.risks
-    .map((t) => `<li>${t}</li>`)
+    .map((t) => `<li>${escapeHtml(t)}</li>`)
     .join("");
 
   document.getElementById("subScoresBar").innerHTML = Object.entries(analysis.subScores)
     .map(
-      ([k, v]) => `<div class="subscore-chip"><span>${k}</span><strong class="mono">${v}</strong></div>`
+      ([k, v]) => `<div class="subscore-chip"><span>${escapeHtml(k)}</span><strong class="mono">${v}</strong></div>`
     )
     .join("");
 
-  // Sentiment
   renderSentimentGauge(
     document.getElementById("sentimentGaugeWrap"),
     s.sentiment?.score ?? 0,
     state.settings.bullishThreshold,
-    state.settings.bearishThreshold
+    -state.settings.bullishThreshold
   );
   const articles = s.sentiment?.articles || [];
   document.getElementById("sentimentHeadlines").innerHTML =
     articles.length > 0
       ? articles
           .slice(0, 3)
-          .map(
-            (a) => `<div class="headline-item">
-            <span>${a.url ? `<a href="${a.url}" target="_blank" rel="noopener">${a.title}</a>` : a.title}</span>
-            <span class="muted-xs mono">${a.source}</span>
-          </div>`
-          )
+          .map((a) => {
+            const safeUrl = sanitizeHttpUrl(a.url);
+            const titleHtml = safeUrl
+              ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(a.title)}</a>`
+              : escapeHtml(a.title);
+            return `<div class="headline-item">
+              <span>${titleHtml}</span>
+              <span class="muted-xs mono">${escapeHtml(a.source)}</span>
+            </div>`;
+          })
           .join("")
       : `<div class="muted-xs">No recent 30-day headlines available.</div>`;
 
-  // Valuation
   document.getElementById("dcfMethodTag").textContent = analysis.dcf.method;
   document.getElementById("valCurrentPrice").textContent = fmtInr(s.price);
   document.getElementById("valGraham").textContent = fmtInr(analysis.grahamNumber);
@@ -235,110 +346,134 @@ function renderDashboard(analysis, peerRows) {
     <div class="ratio-box"><span>WACC / CoE</span><strong class="mono">${analysis.dcf.waccPct || "11.5"}%</strong></div>
   `;
 
-  // Quality
   document.getElementById("qualityScoreVal").textContent = `${analysis.quality.score}/10`;
   document.getElementById("qualityTierBadge").textContent = analysis.quality.tier;
   document.getElementById("qualityChecklist").innerHTML = analysis.quality.checks
     .map(
       (c) => `<li>
-      <span><span class="${c.passed ? "check-ok" : "check-warn"}">${c.passed ? "✓" : "!"}</span>${c.label}</span>
-      <span class="muted-xs">${c.note}</span>
+      <span><span class="${c.passed ? "check-ok" : "check-warn"}">${c.passed ? "✓" : "!"}</span>${escapeHtml(c.label)}</span>
+      <span class="muted-xs">${escapeHtml(c.note)}</span>
     </li>`
     )
     .join("");
 
-  // Financial History Charts
-  let ann = s.annualHistory || [];
-  if (state.chartRange === "3") ann = ann.slice(-3);
-  else if (state.chartRange === "5") ann = ann.slice(-5);
+  renderChartsOnly();
 
-  renderAnnualChart(
-    document.getElementById("annualChartBox"),
-    ann,
-    state.chartType === "line" ? "line" : "bar"
-  );
-  renderQuarterlyChart(
-    document.getElementById("quarterlyChartBox"),
-    s.quarterlyHistory || [],
-    state.chartType
-  );
-
-  // Dividends & Outlook
   document.getElementById("dividendsOutlookBody").innerHTML = `
     <div class="outlook-stat"><span>Dividend Yield</span><strong class="mono">${(f.dividendYieldPct ?? 0).toFixed(2)}%</strong></div>
-    <div class="outlook-stat"><span>Revenue Growth (YoY)</span><strong class="mono">${f.revenueGrowthPct !== null ? f.revenueGrowthPct.toFixed(1) + "%" : "N/A"}</strong></div>
-    <div class="outlook-stat"><span>Earnings Growth (YoY)</span><strong class="mono">${f.earningsGrowthPct !== null ? f.earningsGrowthPct.toFixed(1) + "%" : "N/A"}</strong></div>
+    <div class="outlook-stat"><span>Revenue Growth (YoY)</span><strong class="mono">${f.revenueGrowthPct !== null && f.revenueGrowthPct !== undefined ? f.revenueGrowthPct.toFixed(1) + "%" : "N/A"}</strong></div>
+    <div class="outlook-stat"><span>Earnings Growth (YoY)</span><strong class="mono">${f.earningsGrowthPct !== null && f.earningsGrowthPct !== undefined ? f.earningsGrowthPct.toFixed(1) + "%" : "N/A"}</strong></div>
     <div class="outlook-stat"><span>Beta (Volatility)</span><strong class="mono">${(f.beta ?? 1.0).toFixed(2)}</strong></div>
   `;
 
-  // Peers Table
-  document.getElementById("peerTableBody").innerHTML = peerRows
-    .map((p) => {
-      const isSelf = p.stock.symbol === s.symbol;
-      const mos = p.mosBlended;
-      return `<tr class="${isSelf ? "active-row" : ""}" data-symbol="${p.stock.symbol}">
-        <td><strong>${p.stock.symbol}</strong> <span class="muted-xs">${p.stock.name}</span></td>
-        <td class="num">${fmtInr(p.stock.price)}</td>
-        <td class="num">${p.stock.fundamentals?.pe ? p.stock.fundamentals.pe.toFixed(1) + "x" : "N/A"}</td>
-        <td class="num">${fmtInr(p.grahamNumber)}</td>
-        <td class="num">${fmtInr(p.dcf.value)}</td>
-        <td class="num ${mos !== null ? (mos >= 0 ? "positive" : "negative") : ""}">${mos !== null ? (mos >= 0 ? "+" : "") + mos + "%" : "N/A"}</td>
-        <td class="num">${p.quality.score}/10</td>
-      </tr>`;
-    })
-    .join("");
+  const tbody = document.getElementById("peerTableBody");
+  if (peerRows.length <= 1) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted-xs">${
+      s.basicIndustry === "Diversified"
+        ? "Diversified conglomerate — Sum-of-the-Parts (SOTP) framing recommended over single-sector peers."
+        : "No synchronous pure-play peers available in this session."
+    }</td></tr>`;
+  } else {
+    tbody.innerHTML = peerRows
+      .map((p) => {
+        const isSelf = p.stock.symbol === s.symbol;
+        const mos = p.mosBlended;
+        return `<tr class="${isSelf ? "active-row" : ""}" data-symbol="${escapeHtml(p.stock.symbol)}">
+          <td><strong>${escapeHtml(p.stock.symbol)}</strong> <span class="muted-xs">${escapeHtml(p.stock.name)}</span></td>
+          <td class="num">${fmtInr(p.stock.price)}</td>
+          <td class="num">${p.stock.fundamentals?.pe ? p.stock.fundamentals.pe.toFixed(1) + "x" : "N/A"}</td>
+          <td class="num">${fmtInr(p.grahamNumber)}</td>
+          <td class="num">${fmtInr(p.dcf.value)}</td>
+          <td class="num ${mos !== null ? (mos >= 0 ? "positive" : "negative") : ""}">${mos !== null ? (mos >= 0 ? "+" : "") + mos + "%" : "N/A"}</td>
+          <td class="num">${p.quality.score}/10</td>
+        </tr>`;
+      })
+      .join("");
+  }
 }
 
 function renderScreener() {
   const sectorFilter = document.getElementById("scrSector").value;
   const ratingFilter = document.getElementById("scrRating").value;
-  const minQ = parseFloat(document.getElementById("scrMinQuality").value) || 0;
-  const minMos = parseFloat(document.getElementById("scrMinMos").value) ?? -100;
+  const minQRaw = parseFloat(document.getElementById("scrMinQuality").value);
+  const minQ = Number.isFinite(minQRaw) ? minQRaw : 0;
+  const minMosStr = document.getElementById("scrMinMos").value.trim();
+  const minMosRaw = minMosStr === "" ? NaN : parseFloat(minMosStr);
+  const hasMinMos = Number.isFinite(minMosRaw);
 
-  const allAnalyses = Object.values(REFERENCE_STOCKS).map((st) =>
-    analyzeStock(st, REFERENCE_STOCKS, state.weights, state.settings)
+  // Combine snapshot universe + any cached live stocks
+  const combinedMap = { ...REFERENCE_STOCKS };
+  const cacheMap = loadJson(STORAGE_KEYS.CACHE, {});
+  for (const [sym, entry] of Object.entries(cacheMap)) {
+    if (entry?.data?.price) combinedMap[sym] = entry.data;
+  }
+
+  const allStocks = Object.values(combinedMap);
+  const allAnalyses = allStocks.map((st) =>
+    analyzeStock(st, allStocks.filter((x) => x.basicIndustry === st.basicIndustry), state.weights, state.settings)
   );
 
-  const filtered = allAnalyses
-    .filter((a) => {
-      if (sectorFilter !== "ALL" && a.stock.sector !== sectorFilter) return false;
-      if (ratingFilter !== "ALL" && a.rating !== ratingFilter) return false;
-      if (a.quality.score < minQ) return false;
-      if (a.mosBlended !== null && a.mosBlended < minMos) return false;
-      return true;
-    })
-    .sort((a, b) => b.totalScore - a.totalScore);
+  const filtered = allAnalyses.filter((a) => {
+    const secLabel = a.stock.basicIndustry || a.stock.sector;
+    if (sectorFilter !== "ALL" && a.stock.sector !== sectorFilter && secLabel !== sectorFilter) return false;
+    if (ratingFilter !== "ALL" && a.rating !== ratingFilter) return false;
+    if (a.quality.score < minQ) return false;
+    if (hasMinMos && (a.mosBlended === null || a.mosBlended < minMosRaw)) return false;
+    return true;
+  });
+
+  const { key, dir } = state.screenerSort;
+  filtered.sort((a, b) => {
+    const getVal = (x) => {
+      switch (key) {
+        case "symbol": return x.stock.symbol;
+        case "name": return x.stock.name;
+        case "sector": return x.stock.basicIndustry || x.stock.sector || "";
+        case "price": return x.stock.price ?? -Infinity;
+        case "pe": return x.stock.fundamentals?.pe ?? Infinity;
+        case "roe": return x.stock.fundamentals?.roePct ?? -Infinity;
+        case "mos": return x.mosBlended ?? -Infinity;
+        case "quality": return x.quality.score;
+        case "rating": return x.rating;
+        default: return x.totalScore;
+      }
+    };
+    const va = getVal(a);
+    const vb = getVal(b);
+    if (typeof va === "string") return va.localeCompare(String(vb)) * dir;
+    return (va - vb) * dir;
+  });
 
   document.getElementById("screenerCount").textContent = `${filtered.length} of ${allAnalyses.length} equities`;
   document.getElementById("screenerTableBody").innerHTML = filtered
     .map((a) => {
-      const f = a.stock.fundamentals;
-      return `<tr data-symbol="${a.stock.symbol}">
-        <td class="mono"><strong>${a.stock.symbol}</strong></td>
-        <td>${a.stock.name}</td>
-        <td>${a.stock.sector}</td>
+      const f = a.stock.fundamentals || {};
+      return `<tr data-symbol="${escapeHtml(a.stock.symbol)}">
+        <td class="mono"><strong>${escapeHtml(a.stock.symbol)}</strong></td>
+        <td>${escapeHtml(a.stock.name)}</td>
+        <td>${escapeHtml(a.stock.basicIndustry || a.stock.sector)}</td>
         <td class="num">${fmtInr(a.stock.price)}</td>
         <td class="num">${f.pe ? f.pe.toFixed(1) + "x" : "N/A"}</td>
         <td class="num">${f.roePct ? f.roePct.toFixed(1) + "%" : "N/A"}</td>
-        <td class="num ${a.mosBlended >= 0 ? "positive" : "negative"}">${a.mosBlended !== null ? a.mosBlended + "%" : "N/A"}</td>
+        <td class="num ${a.mosBlended !== null ? (a.mosBlended >= 0 ? "positive" : "negative") : ""}">${a.mosBlended !== null ? a.mosBlended + "%" : "N/A"}</td>
         <td class="num">${a.quality.score}/10</td>
         <td class="num"><strong>${a.totalScore}</strong></td>
-        <td><span class="tier-pill">${a.rating}</span></td>
+        <td><span class="tier-pill">${escapeHtml(a.rating)}</span></td>
       </tr>`;
     })
     .join("");
 }
 
 function renderPeersTab(peerRows) {
-  document.getElementById("peersTabSubtitle").textContent = `${state.currentStock?.sector || ""} Sector Comparison`;
+  document.getElementById("peersTabSubtitle").textContent = `${state.currentStock?.basicIndustry || state.currentStock?.sector || ""} Peer Comparison`;
   document.getElementById("peersDeepDiveContainer").innerHTML = peerRows
     .map(
-      (p) => `<div class="peer-card" data-symbol="${p.stock.symbol}">
+      (p) => `<div class="peer-card" data-symbol="${escapeHtml(p.stock.symbol)}">
       <div class="card-header">
-        <strong>${p.stock.symbol}</strong>
-        <span class="tier-pill">${p.rating} (${p.totalScore})</span>
+        <strong>${escapeHtml(p.stock.symbol)}</strong>
+        <span class="tier-pill">${escapeHtml(p.rating)} (${p.totalScore})</span>
       </div>
-      <div class="muted-xs" style="margin-bottom:10px;">${p.stock.name}</div>
+      <div class="muted-xs" style="margin-bottom:10px;">${escapeHtml(p.stock.name)}</div>
       <div class="metric-row"><span>Price</span><strong class="mono">${fmtInr(p.stock.price)}</strong></div>
       <div class="metric-row"><span>Intrinsic</span><strong class="mono">${fmtInr(p.blendedIntrinsic)}</strong></div>
       <div class="metric-row"><span>Quality</span><strong class="mono">${p.quality.score}/10</strong></div>
@@ -383,14 +518,14 @@ function renderHistoryTab() {
   }
   container.innerHTML = list
     .map(
-      (item) => `<div class="history-row" data-symbol="${item.symbol}">
+      (item) => `<div class="history-row" data-symbol="${escapeHtml(item.symbol)}">
       <div>
-        <strong class="mono">${item.symbol}</strong> — ${item.name}
-        <div class="muted-xs">${new Date(item.at).toLocaleString("en-IN")}</div>
+        <strong class="mono">${escapeHtml(item.symbol)}</strong> — ${escapeHtml(item.name)}
+        <div class="muted-xs">${escapeHtml(new Date(item.at).toLocaleString("en-IN"))}</div>
       </div>
       <div style="text-align:right;">
         <span class="mono">${fmtInr(item.price)}</span> •
-        <span class="tier-pill">${item.rating} (${item.score}/100)</span>
+        <span class="tier-pill">${escapeHtml(item.rating)} (${item.score}/100)</span>
       </div>
     </div>`
     )
@@ -460,10 +595,16 @@ function initModuleToggles() {
     )
     .join("");
 
+  // Apply persisted visibility on boot
+  for (const m of modulesMeta) {
+    document.getElementById(m.elId).classList.toggle("hidden", !state.modules[m.key]);
+  }
+
   container.addEventListener("change", (e) => {
     const k = e.target.dataset.mod;
     if (!k) return;
     state.modules[k] = e.target.checked;
+    saveJson(STORAGE_KEYS.MODULES, state.modules);
     const meta = modulesMeta.find((m) => m.key === k);
     if (meta) {
       document.getElementById(meta.elId).classList.toggle("hidden", !e.target.checked);
@@ -474,26 +615,89 @@ function initModuleToggles() {
 function initSearch() {
   const input = document.getElementById("stockSearchInput");
   const dropdown = document.getElementById("searchDropdown");
+  let searchAbort = null;
+
+  const renderDropdown = (items) => {
+    state.dropdownIndex = -1;
+    if (!items || items.length === 0) {
+      dropdown.classList.add("hidden");
+      dropdown.innerHTML = "";
+      return;
+    }
+    dropdown.innerHTML = items
+      .slice(0, 8)
+      .map(
+        (it, idx) => `<div class="search-item" role="option" data-idx="${idx}" data-symbol="${escapeHtml(it.symbol)}">
+        <span><strong>${escapeHtml(it.name)}</strong>${it.basicIndustry ? ` <small class="muted-xs">• ${escapeHtml(it.basicIndustry)}</small>` : ""}</span>
+        <span class="mono muted-xs">${escapeHtml(it.symbol)} • ${escapeHtml(it.exchange)}</span>
+      </div>`
+      )
+      .join("");
+    dropdown.classList.remove("hidden");
+  };
 
   const runSearch = async () => {
     const q = input.value.trim();
     if (!q) return;
-    dropdown.classList.add("hidden");
 
-    const localMatches = fuzzyMatchStocks(q, REFERENCE_STOCKS, state.settings.fuzzyTolerancePct);
-    if (localMatches.length > 0 && localMatches[0].score >= 0.65) {
+    const localMatches = searchMasterUniverse(
+      q,
+      state.masterUniverse,
+      state.settings.fuzzyTolerancePct
+    );
+    const resolution = resolveSearchAction(localMatches);
+
+    if (resolution.action === "load") {
+      dropdown.classList.add("hidden");
       const top = localMatches[0];
       const note =
-        top.matchType === "fuzzy"
-          ? `✓ Fuzzy search match found: ${top.stock.name} (${top.stock.symbol})`
-          : `✓ Matched ${top.stock.name} (${top.stock.symbol})`;
-      loadAndRenderSymbol(top.stock.symbol, note);
+        resolution.matchType === "fuzzy"
+          ? `✓ Fuzzy match: ${top.item.name} (${resolution.symbol})`
+          : `✓ Matched ${top.item.name} (${resolution.symbol})`;
+      loadAndRenderSymbol(resolution.symbol, note);
       return;
     }
 
-    // Try direct ticker (e.g., WIPRO.NS or HCLTECH)
-    const normalized = q.toUpperCase().includes(".") ? q.toUpperCase() : `${q.toUpperCase()}.NS`;
-    loadAndRenderSymbol(normalized, `Searching live NSE/BSE for ${normalized}...`);
+    if (resolution.action === "disambiguate") {
+      document.getElementById("matchBannerText").textContent =
+        `Multiple matches found for "${q}" — please select one from the list.`;
+      renderDropdown(
+        resolution.candidates.map((c) => ({
+          symbol: c.symbol,
+          name: c.item.name,
+          exchange: c.symbol.endsWith(".BO") ? "BSE" : "NSE",
+          basicIndustry: c.item.basicIndustry,
+        }))
+      );
+      return;
+    }
+
+    // Not in master index -> query live search endpoint first
+    dropdown.classList.add("hidden");
+    try {
+      const res = await fetch(`/.netlify/functions/search?q=${encodeURIComponent(q)}`);
+      if (res.ok) {
+        const json = await res.json();
+        const hits = json.results || [];
+        if (hits.length === 1) {
+          loadAndRenderSymbol(hits[0].symbol, `✓ Live match: ${hits[0].name}`);
+          return;
+        }
+        if (hits.length > 1) {
+          document.getElementById("matchBannerText").textContent =
+            `Multiple live matches for "${q}" — select one below.`;
+          renderDropdown(hits);
+          return;
+        }
+      }
+    } catch {
+      // fall through
+    }
+
+    const fallbackSym = q.toUpperCase().includes(".")
+      ? q.toUpperCase()
+      : `${q.toUpperCase().replace(/\s+/g, "")}.NS`;
+    loadAndRenderSymbol(fallbackSym, `Querying live NSE/BSE for ${fallbackSym}...`);
   };
 
   let debounce;
@@ -505,43 +709,40 @@ function initSearch() {
       return;
     }
     debounce = setTimeout(async () => {
-      const localMatches = fuzzyMatchStocks(q, REFERENCE_STOCKS, state.settings.fuzzyTolerancePct).slice(0, 6);
-      let items = localMatches.map((m) => ({
-        symbol: m.stock.symbol,
-        name: m.stock.name,
-        exchange: m.stock.symbol.endsWith(".BO") ? "BSE" : "NSE",
-      }));
+      const localMatches = searchMasterUniverse(
+        q,
+        state.masterUniverse,
+        state.settings.fuzzyTolerancePct
+      ).slice(0, 6);
 
-      if (items.length < 3) {
-        try {
-          const res = await fetch(`/.netlify/functions/search?q=${encodeURIComponent(q)}`);
-          if (res.ok) {
-            const json = await res.json();
-            const seen = new Set(items.map((x) => x.symbol));
-            for (const r of json.results || []) {
-              if (!seen.has(r.symbol)) items.push(r);
+      const items = localMatches.map((m) => ({
+        symbol: m.symbol,
+        name: m.item.name,
+        exchange: m.symbol.endsWith(".BO") ? "BSE" : "NSE",
+        basicIndustry: m.item.basicIndustry,
+      }));
+      renderDropdown(items);
+
+      if (searchAbort) searchAbort.abort();
+      searchAbort = new AbortController();
+      try {
+        const res = await fetch(`/.netlify/functions/search?q=${encodeURIComponent(q)}`, {
+          signal: searchAbort.signal,
+        });
+        if (res.ok) {
+          const json = await res.json();
+          const seen = new Set(items.map((x) => x.symbol));
+          for (const r of json.results || []) {
+            if (!seen.has(r.symbol)) {
+              items.push(r);
+              seen.add(r.symbol);
             }
           }
-        } catch {
-          // ignore when offline
+          renderDropdown(items);
         }
+      } catch {
+        // aborted or offline
       }
-
-      if (items.length === 0) {
-        dropdown.classList.add("hidden");
-        return;
-      }
-
-      dropdown.innerHTML = items
-        .slice(0, 8)
-        .map(
-          (it) => `<div class="search-item" data-symbol="${it.symbol}">
-          <span><strong>${it.name}</strong></span>
-          <span class="mono muted-xs">${it.symbol} • ${it.exchange}</span>
-        </div>`
-        )
-        .join("");
-      dropdown.classList.remove("hidden");
     }, 180);
   });
 
@@ -560,11 +761,40 @@ function initSearch() {
   });
 
   input.addEventListener("keydown", (e) => {
+    const rows = [...dropdown.querySelectorAll(".search-item")];
+    if (!dropdown.classList.contains("hidden") && rows.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.dropdownIndex = (state.dropdownIndex + 1) % rows.length;
+        rows.forEach((r, i) => r.classList.toggle("active", i === state.dropdownIndex));
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.dropdownIndex = (state.dropdownIndex - 1 + rows.length) % rows.length;
+        rows.forEach((r, i) => r.classList.toggle("active", i === state.dropdownIndex));
+        return;
+      }
+      if (e.key === "Escape") {
+        dropdown.classList.add("hidden");
+        return;
+      }
+      if (e.key === "Enter" && state.dropdownIndex >= 0) {
+        e.preventDefault();
+        const sym = rows[state.dropdownIndex].dataset.symbol;
+        input.value = sym;
+        dropdown.classList.add("hidden");
+        switchTab("dashboard");
+        loadAndRenderSymbol(sym);
+        return;
+      }
+    }
     if (e.key === "Enter") {
       switchTab("dashboard");
       runSearch();
     }
   });
+
   document.getElementById("runAnalyzeBtn").addEventListener("click", () => {
     switchTab("dashboard");
     runSearch();
@@ -583,6 +813,7 @@ function initSearch() {
 
 function switchTab(tabName) {
   state.activeTab = tabName;
+  syncUrlState();
   document.querySelectorAll(".nav-tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tabName);
   });
@@ -595,9 +826,12 @@ function switchTab(tabName) {
 function initModalsAndDrawer() {
   const drawer = document.getElementById("optionsDrawer");
   const backdrop = document.getElementById("drawerBackdrop");
+  const modal = document.getElementById("infoModal");
+
   const openDrawer = () => {
     drawer.classList.remove("hidden");
     backdrop.classList.remove("hidden");
+    document.getElementById("closeOptionsBtn").focus();
   };
   const closeDrawer = () => {
     drawer.classList.add("hidden");
@@ -607,7 +841,13 @@ function initModalsAndDrawer() {
   document.getElementById("closeOptionsBtn").addEventListener("click", closeDrawer);
   backdrop.addEventListener("click", closeDrawer);
 
-  // Settings sliders
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (!modal.classList.contains("hidden")) modal.classList.add("hidden");
+      else if (!drawer.classList.contains("hidden")) closeDrawer();
+    }
+  });
+
   const fuzzySlider = document.getElementById("fuzzyTolSlider");
   const bullSlider = document.getElementById("bullThreshSlider");
   fuzzySlider.value = state.settings.fuzzyTolerancePct;
@@ -631,30 +871,28 @@ function initModalsAndDrawer() {
 
   document.getElementById("clearCacheBtn").addEventListener("click", () => {
     localStorage.removeItem(STORAGE_KEYS.CACHE);
-    loadAndRenderSymbol(state.activeSymbol, "Cache cleared — refreshed data.");
+    loadAndRenderSymbol(state.activeSymbol, "Cache cleared — fetching fresh data.");
   });
 
-  // Info modal
-  const modal = document.getElementById("infoModal");
   const modalTitle = document.getElementById("modalTitle");
   const modalBody = document.getElementById("modalBody");
   const docs = {
     faq: {
       title: "FAQ & Methodology",
-      html: `<p><strong>How is data sourced?</strong><br/>When deployed on Netlify, serverless functions query Yahoo Finance (NSE/BSE quotes &amp; financial statements) and Google News RSS (30-day headlines). If offline or rate-limited, the app transparently switches to the verified FY25 Snapshot.</p>
-             <p><strong>Are weights normalized?</strong><br/>Yes. Whatever values you set on the 6 sliders, the engine divides by their sum so your composite score always stays on a 0–100 scale.</p>`,
+      html: `<p><strong>How is data sourced?</strong><br/>Netlify Functions query live quotes, financial statements, and Google News India RSS with a 15-minute server cache and batched SEBI 4-tier peer comparison. If offline, the app falls back to the reconciled post-2025/26 snapshot.</p>
+             <p><strong>How are peers selected?</strong><br/>Peers are matched strictly by SEBI 4-tier Basic Industry (stepping up to Industry only when &lt;3 peers exist) and ranked by log market-cap proximity.</p>`,
     },
     formulas: {
       title: "Valuation Formulas",
-      html: `<p><strong>Graham Number:</strong> <code>sqrt(22.5 × EPS × BVPS)</code>. Only computed when both EPS and BVPS are positive.</p>
-             <p><strong>2-Stage FCFF DCF:</strong> Uses 5-year projected Free Cash Flow discounted at WACC (<code>7.0% Rf + Beta × 5.5% ERP</code>) plus a 4.5% terminal growth perpetuity, minus Net Debt.</p>
-             <p><strong>Banks &amp; NBFCs:</strong> Uses Justified P/B Excess Return (<code>BVPS × (ROE - g) / (CoE - g)</code>) since traditional FCF is not meaningful for deposit-taking institutions.</p>`,
+      html: `<p><strong>Non-Financial DCF:</strong> Capital-weighted after-tax WACC (<code>7.25% G-Sec + Beta × 4.75% ERP</code>, 25.17% corporate tax shield) with 3-year normalized FCF.</p>
+             <p><strong>Banks &amp; NBFCs:</strong> 2-Stage Excess Return Model compounding 5-year ROE spread above Cost of Equity before fading to terminal Justified P/B.</p>
+             <p><strong>Margin of Safety:</strong> Standardized as <code>(Intrinsic - Price) / Price × 100</code> (% upside/downside).</p>`,
     },
     api: {
       title: "Netlify Deployment & API Setup",
-      html: `<p>This project uses zero-dependency Node 20+ Netlify Functions in <code>netlify/functions/</code>:</p>
-             <ul><li><code>/.netlify/functions/analyze?symbol=TATAMOTORS.NS</code></li><li><code>/.netlify/functions/search?q=tata</code></li></ul>
-             <p>Deploy directly via Git or <code>netlify deploy --prod</code> with no build step required.</p>`,
+      html: `<p>Zero-dependency Node 20+ Netlify Functions in <code>netlify/functions/</code>:</p>
+             <ul><li><code>/.netlify/functions/analyze?symbol=TMCV.NS&amp;withPeers=1</code></li><li><code>/.netlify/functions/search?q=tata</code></li></ul>
+             <p>Optionally set <code>EODHD_API_KEY</code> in Netlify environment variables for institutional EODHD fundamentals.</p>`,
     },
   };
 
@@ -665,6 +903,7 @@ function initModalsAndDrawer() {
       modalTitle.textContent = d.title;
       modalBody.innerHTML = d.html;
       modal.classList.remove("hidden");
+      document.getElementById("closeModalBtn").focus();
     });
   });
   document.getElementById("closeModalBtn").addEventListener("click", () => modal.classList.add("hidden"));
@@ -674,12 +913,19 @@ function initModalsAndDrawer() {
 }
 
 function initEventDelegation() {
-  // Top nav
+  document.getElementById("brandHome").addEventListener("click", (e) => {
+    e.preventDefault();
+    switchTab("dashboard");
+  });
+
+  document.getElementById("retryFetchBtn").addEventListener("click", () => {
+    loadAndRenderSymbol(state.activeSymbol);
+  });
+
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
-  // View segmented toggle
   document.querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
@@ -689,14 +935,13 @@ function initEventDelegation() {
     });
   });
 
-  // Chart controls
   document.getElementById("timeframeBtns").addEventListener("click", (e) => {
     const btn = e.target.closest(".pill-btn");
     if (!btn) return;
     document.querySelectorAll("#timeframeBtns .pill-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     state.chartRange = btn.dataset.range;
-    recomputeAndRender();
+    renderChartsOnly();
   });
   document.getElementById("chartTypeBtns").addEventListener("click", (e) => {
     const btn = e.target.closest(".pill-btn");
@@ -704,10 +949,9 @@ function initEventDelegation() {
     document.querySelectorAll("#chartTypeBtns .pill-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     state.chartType = btn.dataset.ctype;
-    recomputeAndRender();
+    renderChartsOnly();
   });
 
-  // Click any row with data-symbol (Peers, Screener, History)
   document.addEventListener("click", (e) => {
     const target = e.target.closest("[data-symbol]");
     if (!target || target.classList.contains("search-item")) return;
@@ -717,9 +961,8 @@ function initEventDelegation() {
     loadAndRenderSymbol(sym);
   });
 
-  // Screener filters
   const sectorSel = document.getElementById("scrSector");
-  const sectors = [...new Set(Object.values(REFERENCE_STOCKS).map((s) => s.sector))].sort();
+  const sectors = [...new Set(Object.values(REFERENCE_STOCKS).map((s) => s.basicIndustry || s.sector))].sort();
   sectors.forEach((sec) => {
     const opt = document.createElement("option");
     opt.value = sec;
@@ -727,18 +970,27 @@ function initEventDelegation() {
     sectorSel.appendChild(opt);
   });
   ["scrSector", "scrRating", "scrMinQuality", "scrMinMos"].forEach((id) => {
-    document.getElementById(id).addEventListener("change", renderScreener);
+    const el = document.getElementById(id);
+    el.addEventListener("change", renderScreener);
+    el.addEventListener("input", renderScreener);
   });
 
-  // History clear
+  document.querySelectorAll("#tab-screener th.sortable").forEach((th) => {
+    th.addEventListener("click", () => {
+      const k = th.dataset.sort;
+      if (state.screenerSort.key === k) state.screenerSort.dir *= -1;
+      else state.screenerSort = { key: k, dir: -1 };
+      renderScreener();
+    });
+  });
+
   document.getElementById("clearHistoryBtn").addEventListener("click", () => {
     localStorage.removeItem(STORAGE_KEYS.HISTORY);
     renderHistoryTab();
   });
 
-  // Exports
-  const doCsv = () => state.currentAnalysis && exportCsv(state.currentAnalysis, state.currentPeers);
-  const doHtml = () => state.currentAnalysis && exportHtmlReport(state.currentAnalysis, state.currentPeers);
+  const doCsv = () => state.currentAnalysis && exportCsv(state.currentAnalysis, state.currentPeers, state.modules);
+  const doHtml = () => state.currentAnalysis && exportHtmlReport(state.currentAnalysis, state.currentPeers, state.modules);
   document.getElementById("sideCsvBtn").addEventListener("click", doCsv);
   document.getElementById("repCsvBtn").addEventListener("click", doCsv);
   document.getElementById("sideHtmlBtn").addEventListener("click", doHtml);
@@ -747,13 +999,14 @@ function initEventDelegation() {
   document.getElementById("repPdfBtn").addEventListener("click", triggerPdfReport);
 }
 
-// Bootstrap
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
+  await loadMasterUniverse();
   initWeightSliders();
   initModuleToggles();
   initSearch();
   initModalsAndDrawer();
   initEventDelegation();
   renderHistoryTab();
+  if (state.activeTab !== "dashboard") switchTab(state.activeTab);
   loadAndRenderSymbol(state.activeSymbol);
 });
