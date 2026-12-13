@@ -1,0 +1,13 @@
+{
+  "name": "indian-equities-analyzer",
+  "version": "1.0.0",
+  "description": "Reliable, factual NSE/BSE Indian Equities Analyzer deployable on Netlify",
+  "private": true,
+  "scripts": {
+    "dev": "netlify dev",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
