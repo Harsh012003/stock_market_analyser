@@ -65,7 +65,7 @@
       <div id="searchDropdown" class="search-dropdown hidden" role="listbox"></div>
     </div>
     <div id="matchBanner" class="match-banner">
-      <span id="matchBannerText">Ready — Showing TATAMOTORS.NS</span>
+      <span id="matchBannerText">Loading NSE/BSE master index...</span>
     </div>
   </section>
 
@@ -105,19 +105,28 @@
     <main class="main-content">
       <!-- TAB 1: DASHBOARD -->
       <section id="tab-dashboard" class="tab-panel active">
+        <!-- Error State Card -->
+        <div id="dashboardErrorCard" class="card error-card hidden">
+          <div>
+            <strong id="errorTitle">Unable to load equity data</strong>
+            <div id="errorMessage" class="muted-xs">Live API failed and no snapshot record exists for this symbol.</div>
+          </div>
+          <button id="retryFetchBtn" class="btn btn-primary btn-sm">Retry</button>
+        </div>
+
         <!-- Stock Header Strip -->
         <div class="stock-header-card">
           <div>
             <div class="stock-title-row">
-              <h2 id="stockTitle">Tata Motors Ltd</h2>
-              <span id="stockSymbolBadge" class="ticker-badge mono">TATAMOTORS.NS</span>
-              <span id="stockSectorBadge" class="sector-badge">Automobiles</span>
+              <h2 id="stockTitle">Loading...</h2>
+              <span id="stockSymbolBadge" class="ticker-badge mono">--</span>
+              <span id="stockSectorBadge" class="sector-badge">--</span>
             </div>
-            <div id="stockMetaLine" class="muted-meta">NSE • Market Cap: ₹3,11,200 Cr • 52W Range: ₹775.40 – ₹1,179.00</div>
+            <div id="stockMetaLine" class="muted-meta">NSE/BSE • Market Cap: -- • 52W Range: --</div>
           </div>
           <div class="price-hero">
-            <div id="stockPriceHero" class="price-big mono">₹845.50</div>
-            <div id="stockChangeHero" class="price-change positive mono">+0.87%</div>
+            <div id="stockPriceHero" class="price-big mono">--</div>
+            <div id="stockChangeHero" class="price-change mono">--</div>
           </div>
         </div>
 
@@ -129,8 +138,8 @@
               <span id="recConfidence" class="muted-xs">Weighted Model</span>
             </div>
             <div class="rec-body">
-              <div id="recBadge" class="rec-badge buy">BUY</div>
-              <div id="recScore" class="rec-score mono">Score: 76/100</div>
+              <div id="recBadge" class="rec-badge hold">--</div>
+              <div id="recScore" class="rec-score mono">Score: --/100</div>
             </div>
             <div class="rec-bullets">
               <ul id="recStrengths" class="bullet-list good"></ul>
@@ -142,7 +151,7 @@
           <article class="card" id="mod-sentiment">
             <div class="card-header">
               <span class="card-label">Market Sentiment (30 Days)</span>
-              <span class="muted-xs">News Lexicon</span>
+              <span class="muted-xs">India News Lexicon</span>
             </div>
             <div id="sentimentGaugeWrap"></div>
             <div id="sentimentHeadlines" class="headlines-list"></div>
@@ -154,24 +163,24 @@
           <article class="card" id="mod-valuation">
             <div class="card-header">
               <span class="card-label">Valuation &amp; Intrinsic Value</span>
-              <span id="dcfMethodTag" class="muted-xs">2-Stage FCFF DCF</span>
+              <span id="dcfMethodTag" class="muted-xs">--</span>
             </div>
             <div class="val-metrics">
               <div class="metric-row">
                 <span>Current Price</span>
-                <strong id="valCurrentPrice" class="mono">₹845.50</strong>
+                <strong id="valCurrentPrice" class="mono">--</strong>
               </div>
               <div class="metric-row">
-                <span>Graham Number <small class="muted-xs">(√22.5×EPS×BVPS)</small></span>
-                <strong id="valGraham" class="mono">₹698.90</strong>
+                <span>Graham Number <small class="muted-xs">(Ref: √22.5×EPS×BVPS)</small></span>
+                <strong id="valGraham" class="mono">--</strong>
               </div>
               <div class="metric-row">
-                <span id="valDcfLabel">DCF Intrinsic Value</span>
-                <strong id="valDcf" class="mono">₹1,020.40</strong>
+                <span id="valDcfLabel">Intrinsic Value</span>
+                <strong id="valDcf" class="mono">--</strong>
               </div>
               <div class="metric-row highlight-row">
-                <span>Blended Margin of Safety</span>
-                <strong id="valMos" class="mono">+14.2%</strong>
+                <span>Margin of Safety (% Upside)</span>
+                <strong id="valMos" class="mono">--</strong>
               </div>
               <div class="val-ratios full-only" id="valRatiosGrid"></div>
             </div>
@@ -180,10 +189,10 @@
           <article class="card" id="mod-quality">
             <div class="card-header">
               <span class="card-label">Quality Score</span>
-              <span id="qualityTierBadge" class="tier-pill">High Quality</span>
+              <span id="qualityTierBadge" class="tier-pill">--</span>
             </div>
             <div class="quality-hero">
-              <span id="qualityScoreVal" class="quality-big mono">8.5/10</span>
+              <span id="qualityScoreVal" class="quality-big mono">--/10</span>
               <span class="muted-xs">Fundamental Health Checklist</span>
             </div>
             <ul id="qualityChecklist" class="quality-list"></ul>
@@ -277,23 +286,23 @@
             </label>
             <label class="inline-filter">
               Min MoS (%)
-              <input id="scrMinMos" type="number" step="5" value="-100" />
+              <input id="scrMinMos" type="number" step="5" value="" placeholder="Any" />
             </label>
           </div>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>Symbol</th>
-                  <th>Company</th>
-                  <th>Sector</th>
-                  <th class="num">Price (₹)</th>
-                  <th class="num">P/E</th>
-                  <th class="num">ROE (%)</th>
-                  <th class="num">MoS (%)</th>
-                  <th class="num">Quality</th>
-                  <th class="num">Score</th>
-                  <th>Rating</th>
+                  <th class="sortable" data-sort="symbol">Symbol</th>
+                  <th class="sortable" data-sort="name">Company</th>
+                  <th class="sortable" data-sort="sector">Basic Industry</th>
+                  <th class="num sortable" data-sort="price">Price (₹)</th>
+                  <th class="num sortable" data-sort="pe">P/E</th>
+                  <th class="num sortable" data-sort="roe">ROE (%)</th>
+                  <th class="num sortable" data-sort="mos">MoS (%)</th>
+                  <th class="num sortable" data-sort="quality">Quality</th>
+                  <th class="num sortable" data-sort="score">Score</th>
+                  <th class="sortable" data-sort="rating">Rating</th>
                 </tr>
               </thead>
               <tbody id="screenerTableBody"></tbody>
