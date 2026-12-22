@@ -1,4 +1,4 @@
-// "IPOs": open, upcoming and recently closed issues, GMP, and a check of the accounts.
+// "IPOs": open, upcoming and recently closed issues, and a check of the accounts.
 import { analyzeIpo } from "./ipo.js";
 import { callApi, dateText, errorBox, esc, flagList, money, safeUrl, timeText, verdictBadge } from "./util.js";
 
@@ -9,13 +9,6 @@ const openSlugs = new Set();
 
 const CREDIT = '<p class="soft">IPO data by <a href="https://www.ipoguru.in/" target="_blank" rel="noopener">IPO Guru</a></p>';
 const TABS = [["Open", "Open now"], ["Upcoming", "Coming soon"], ["Closed", "Closed recently"]];
-
-function gmpText(ipo) {
-  const g = ipo.gmp;
-  if (!g || g.price === null || g.price === undefined || g.price === "") return '<strong>Not quoted</strong>';
-  const pct = parseFloat(g.percentage);
-  return `<strong>₹${esc(g.price)}${Number.isFinite(pct) ? ` (${pct > 0 ? "+" : ""}${pct.toFixed(1)}%)` : ""}</strong><span class="soft">${esc(g.updated_at_label || "time not given")}</span>`;
-}
 
 function detailBlock(ipo) {
   const d = details[ipo.slug];
@@ -53,7 +46,6 @@ function ipoCard(ipo) {
       ${fact("Smallest amount", strong(ipo.min_investment ? money(ipo.min_investment, 0) : "Not announced") + (ipo.lot_size ? `<span class="soft">${ipo.lot_size} shares</span>` : ""))}
       ${fact("Total size", strong(ipo.issue_size ? `₹${esc(ipo.issue_size)} Cr` : "Not announced"))}
       ${ipo.subscription_total ? fact("Applied for so far", strong(`${esc(ipo.subscription_total)} times`)) : ""}
-      ${fact("GMP (unofficial)", gmpText(ipo))}
       ${ipo.listing_price ? fact("Listed at", strong(`₹${esc(ipo.listing_price)}`) + (typeof ipo.listing_gain_percent === "number" ? `<span class="${ipo.listing_gain_percent >= 0 ? "up" : "down"}">${ipo.listing_gain_percent > 0 ? "+" : ""}${ipo.listing_gain_percent.toFixed(1)}%</span>` : "")) : ""}
     </div>
     <button class="btn" data-ipo="${esc(ipo.slug)}" aria-expanded="${open}">${open ? "Hide" : "Check this company"}</button>
@@ -66,14 +58,14 @@ function draw(box) {
   if (!data.configured) {
     box.innerHTML = `${head}<section class="card empty"><h3>IPO data is not connected yet</h3><p>This page needs a data key that only the site owner can add:</p>
       <ol><li>Sign up at the <a href="https://www.ipoguru.in/developer/login" target="_blank" rel="noopener">IPO Guru developer page</a> and copy the key.</li><li>In Netlify open Site configuration, then Environment variables, and add <code>IPOGURU_API_KEY</code> with that key.</li><li>Deploy the site again.</li></ol>
-      <p class="soft">The free plan shows the IPO list, dates, prices and GMP. Company accounts, needed for the analysis, start with the ₹99 a month plan.</p></section>`;
+      <p class="soft">The free plan shows the IPO list, dates and prices. Company accounts, needed for the analysis, start with the ₹99 a month plan.</p></section>`;
     return;
   }
   const list = data.ipos.filter((x) => x.status === tab);
   const count = (s) => data.ipos.filter((x) => x.status === s).length;
   box.innerHTML = `${head}
     <div class="tabs" role="group" aria-label="Which IPOs to show">${TABS.map(([k, name]) => `<button data-tab="${k}" aria-pressed="${k === tab}">${name} (${count(k)})</button>`).join("")}</div>
-    <div class="notice"><p><strong>About GMP:</strong> the grey market premium is what people pay privately for the shares before listing. It is unofficial, can be manipulated and often turns out wrong. We show it, but never use it to judge an IPO.</p></div>
+    <div class="notice"><p><strong>Why there is no GMP here:</strong> in November 2026 SEBI, the market regulator, asked for grey market premiums to stop being published. They are unofficial, nobody checks them, and they can mislead you about the listing price.</p></div>
     ${list.map(ipoCard).join("") || `<section class="card empty"><p>No IPOs here at the moment.</p></section>`}
     <p class="soft">${data.stale ? "Old data" : "Updated"} ${esc(timeText(data.fetchedAt))}</p>${CREDIT}`;
   box.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => ((tab = b.dataset.tab), draw(box))));

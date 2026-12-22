@@ -5,7 +5,7 @@ Check any NSE or BSE stock, track a portfolio against your own goals, and follow
 ## Pages
 - **Check a stock**: verdict (Buy, Accumulate, Hold, Reduce, Sell) with reasons, risk level, price range, goal check, accounts check, similar companies, headlines.
 - **My Portfolio**: holdings with a short- or long-term goal, and advice for each. Saved only in the visitor's browser, with backup and restore.
-- **IPOs**: open, upcoming and recently closed issues, GMP, and a check of the accounts. Needs a key, see below.
+- **IPOs**: open, upcoming and recently closed issues, and a check of the accounts. Needs a key, see below.
 - **Stock list**: 48 well-known companies to browse and filter.
 - **Reports**: company, accounts, comparison and portfolio reports as PDF (through the browser's print box) or CSV for Excel.
 
@@ -22,7 +22,7 @@ Yahoo Finance (unofficial) and Google News. Nothing is built in or invented: if 
 1. Get a key from the [IPO Guru developer page](https://www.ipoguru.in/developer/login).
 2. In Netlify add the environment variable `IPOGURU_API_KEY`, then deploy again.
 
-The free plan (10 requests a day, non-commercial) gives the list, dates, prices and GMP. Company accounts, and so the IPO analysis, need the Basic plan or higher. Their terms require the credit link shown on the page and do not allow presenting GMP as a prediction.
+The free plan (10 requests a day, non-commercial) gives the list, dates and prices. Company accounts, and so the IPO analysis, need the Basic plan or higher. Their terms require the credit link shown on the page. Grey market premiums (GMP) are left out on purpose: SEBI asked in November 2026 for them to stop being published.
 
 ## Deploy and run
 Connect the repository in Netlify; `netlify.toml` has the settings. Locally use `netlify dev` (opening `index.html` directly does not start the functions). Run the tests with `npm test`.

@@ -1,5 +1,5 @@
-// IPO checks on the figures in the offer document. GMP is deliberately not used here:
-// it is an unofficial grey-market rumour, so the page shows it on its own.
+// IPO checks on the figures in the offer document. Grey market premiums are
+// not used or shown: SEBI asked in November 2026 for them to stop being published.
 
 const toNum = (v) => {
   const n = typeof v === "number" ? v : parseFloat(String(v ?? "").replace(/[₹,\s]/g, "").replace(/^\((.*)\)$/, "-$1"));

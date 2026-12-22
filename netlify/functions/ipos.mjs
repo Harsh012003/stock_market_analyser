@@ -42,6 +42,12 @@ function cached(body, seconds) {
   return res;
 }
 
+/** SEBI asked in November 2026 for grey market premiums not to be published, so they are never passed on. */
+function withoutGmp(ipo) {
+  if (!ipo) return ipo;
+  return Object.fromEntries(Object.entries(ipo).filter(([key]) => !/gmp/i.test(key)));
+}
+
 export function resetIpoCache() {
   lastGood.clear();
   blockedUntil = 0;
@@ -60,7 +66,7 @@ export default async (request) => {
       plan: body.plan || "free",
       fetchedAt: new Date(savedAt).toISOString(),
       stale: Boolean(stale),
-      ...(slug ? { ipo: body.data } : { ipos: body.data || [] }),
+      ...(slug ? { ipo: withoutGmp(body.data) } : { ipos: (body.data || []).map(withoutGmp) }),
     };
     return stale ? jsonResponse(out) : cached(out, freshFor(body.plan));
   } catch (err) {
