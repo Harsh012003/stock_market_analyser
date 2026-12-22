@@ -2,6 +2,7 @@ import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import analyze from "../netlify/functions/analyze.mjs";
+import searchFn from "../netlify/functions/search.mjs";
 import newsFn from "../netlify/functions/news.mjs";
 import { namesCompany, resetNewsCache } from "../netlify/lib/news.mjs";
 import ipos, { resetIpoCache } from "../netlify/functions/ipos.mjs";
@@ -150,4 +151,13 @@ test("news: company names made of common words still match their own headlines",
   assert.ok(!namesCompany("Front page news on markets", "Page Industries Limited", ["PAGEIND"]));
   assert.ok(namesCompany("Coal India raises prices", "Coal India Limited", ["COALINDIA"]));
   assert.ok(!namesCompany("Coal stocks fall", "Coal India Limited", ["COALINDIA"]));
+});
+
+test("search: finds companies however the name is typed", async () => {
+  const first = async (q) => (await (await call(searchFn, `q=${encodeURIComponent(q)}`)).json()).results[0]?.symbol;
+  globalThis.fetch = async () => new Response("", { status: 429 }); // NSE's list alone must be enough
+  for (const [q, symbol] of Object.entries({
+    "HG INFRA": "HGINFRA.NS", "h.g. infra": "HGINFRA.NS", "infra hg": "HGINFRA.NS", SBI: "SBIN.NS", LIC: "LICI.NS", "L&T": "LT.NS",
+    "d mart": "DMART.NS", zomato: "ETERNAL.NS", relience: "RELIANCE.NS", "j k cement": "JKCEMENT.NS", "TCS.NS": "TCS.NS", xyzqwk: undefined,
+  })) assert.equal(await first(q), symbol, q);
 });
