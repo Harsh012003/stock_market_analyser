@@ -73,7 +73,7 @@ export function attachStockSearch(input, list, onPick) {
       else submit();
     }
   });
-  input.addEventListener("blur", () => setTimeout(close, 150));
+  input.addEventListener("blur", () => setTimeout(() => document.activeElement !== input && close(), 150));
   list.addEventListener("mousedown", (e) => {
     const li = e.target.closest("li[data-i]");
     if (!li) return;
@@ -84,7 +84,8 @@ export function attachStockSearch(input, list, onPick) {
   /** Goes straight to the stock when only one fits; otherwise leaves the choices open. */
   async function submit() {
     const q = input.value.trim();
-    if (q.length < 2) return input.focus();
+    input.focus(); // clicking the button moved focus away, which would close the choices
+    if (q.length < 2) return;
     clearTimeout(timer);
     const found = await lookup(q);
     if (!found) return;
