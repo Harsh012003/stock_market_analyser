@@ -28,3 +28,7 @@ The free plan (10 requests a day, non-commercial) gives the list, dates, prices 
 Connect the repository in Netlify; `netlify.toml` has the settings. Locally use `netlify dev` (opening `index.html` directly does not start the functions). Run the tests with `npm test`.
 
 > For information and learning only. Not advice from a SEBI-registered adviser.
+
+## Company list
+
+Search uses `public/data/nse_companies.json`: names and symbols from NSE's official lists, no prices. Companies listed later are still found through Yahoo's own search. To refresh the list, run `node scripts/update-companies.mjs` and commit the file.

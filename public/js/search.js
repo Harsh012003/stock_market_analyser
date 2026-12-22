@@ -32,18 +32,6 @@ export function attachStockSearch(input, list, onPick) {
   const localHits = async (q) =>
     searchMasterUniverse(q, await loadMaster()).slice(0, 6).map((m) => ({ symbol: m.symbol, name: m.item.name, exact: m.matchType === "exact" }));
 
-  /** The same company on both exchanges is one choice: NSE, unless BSE was asked for. */
-  const merge = (q, a, b) => {
-    const wantBse = /\.bo$/i.test(q) || /^\d{6}$/.test(q);
-    const out = [];
-    for (const x of [...a, ...b]) {
-      const same = out.findIndex((o) => ticker(o.symbol) === ticker(x.symbol));
-      if (same < 0) out.push(x);
-      else if (!wantBse && out[same].symbol.endsWith(".BO") && x.symbol.endsWith(".NS")) out[same] = x;
-    }
-    return out.slice(0, 8);
-  };
-
   async function lookup(q) {
     const mine = ++turn;
     const local = await localHits(q);
@@ -54,10 +42,11 @@ export function attachStockSearch(input, list, onPick) {
     try {
       const { results } = await callApi(`search?q=${encodeURIComponent(q)}`);
       if (mine !== turn) return null;
-      items = merge(q, local, results || []);
+      // The full search ranks better than the small index, so its order wins
+      items = results.length ? results : local;
       draw();
     } catch {
-      // the local index still answers
+      if (mine !== turn) return null; // the small index still answers
     }
     return items;
   }
@@ -84,7 +73,7 @@ export function attachStockSearch(input, list, onPick) {
       else submit();
     }
   });
-  input.addEventListener("blur", () => setTimeout(close, 150));
+  input.addEventListener("blur", () => setTimeout(() => document.activeElement !== input && close(), 150));
   list.addEventListener("mousedown", (e) => {
     const li = e.target.closest("li[data-i]");
     if (!li) return;
@@ -95,14 +84,15 @@ export function attachStockSearch(input, list, onPick) {
   /** Goes straight to the stock when only one fits; otherwise leaves the choices open. */
   async function submit() {
     const q = input.value.trim();
-    if (q.length < 2) return input.focus();
+    input.focus(); // clicking the button moved focus away, which would close the choices
+    if (q.length < 2) return;
     clearTimeout(timer);
     const found = await lookup(q);
     if (!found) return;
-    const exact = found.find((x) => x.exact || ticker(x.symbol).toLowerCase() === q.toLowerCase().replace(/\.(ns|bo)$/, ""));
+    const exact = found.find((x) => x.exact);
     if (exact || found.length === 1) pick(exact || found[0]);
     else if (!found.length) {
-      list.innerHTML = `<li class="none">No NSE or BSE company found for “${esc(q)}”.</li>`;
+      list.innerHTML = `<li class="none">No company found for “${esc(q)}”. Try one word of the name, or the NSE symbol.</li>`;
       list.hidden = false;
     }
   }

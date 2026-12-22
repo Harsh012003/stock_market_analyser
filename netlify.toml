@@ -4,8 +4,8 @@
 
 [functions]
   node_bundler = "esbuild"
-  # Without this the functions cannot read the index once deployed, and peers disappear.
-  included_files = ["public/data/nse_bse_master.json"]
+  # Without this the functions cannot read the index once deployed, and peers and search break.
+  included_files = ["public/data/nse_bse_master.json", "public/data/nse_companies.json"]
 
 [[redirects]]
   from = "/api/*"
