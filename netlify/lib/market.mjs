@@ -59,12 +59,18 @@ const pct = (v) => (num(v) === null ? null : round(num(v) * 100));
 const crore = (v, d = 1) => (v === null || v === undefined ? null : round(v / 1e7, d));
 
 /** GET from Yahoo, trying the second host when the first is rate-limited or down. */
-async function yahooJson(pathAndQuery, cookie) {
+async function yahooJson(pathAndQuery, cookie, body) {
   let last = "";
   for (const host of YAHOO_HOSTS) {
     try {
       const res = await fetch(host + pathAndQuery, {
-        headers: cookie ? { ...HEADERS, Cookie: cookie } : HEADERS,
+        method: body ? "POST" : "GET",
+        body: body ? JSON.stringify(body) : undefined,
+        headers: {
+          ...HEADERS,
+          ...(cookie ? { Cookie: cookie } : {}),
+          ...(body ? { "Content-Type": "application/json" } : {}),
+        },
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
       if (res.ok) return await res.json();
@@ -195,6 +201,11 @@ const SERIES = [
   "annualCurrentLiabilities", "annualFreeCashFlow", "annualOperatingRevenue",
   "quarterlyTotalRevenue", "quarterlyOperatingRevenue", "quarterlyNetIncome",
   "annualOrdinarySharesNumber", "quarterlyOrdinarySharesNumber",
+  // For the accounts check: what is one-time, what turned into cash, what is only owed
+  ...["NormalizedIncome", "PretaxIncome", "TaxProvision", "InterestExpense", "OtherNonOperatingIncomeExpenses",
+    "DepreciationAndAmortizationInIncomeStatement"].flatMap((k) => [`annual${k}`, `quarterly${k}`]),
+  "annualNetIncomeDiscontinuousOperations", "annualOperatingCashFlow", "annualAccountsReceivable",
+  "annualInventory", "annualTotalDebt", "annualStockholdersEquity",
 ];
 
 /** Yahoo stopped filling the old statement modules, so statements come from this endpoint. */
@@ -237,6 +248,15 @@ async function rateToInr(currency) {
   return (await fetchQuotes([pair])).quotes[pair]?.price ?? null;
 }
 
+/** First year-end after a demerger or similar, when older years describe a different company. */
+export function comparableFrom(rows) {
+  let from = rows[0]?.endDate ?? null;
+  for (let i = 1; i < rows.length; i++) {
+    if (rows[i - 1].revenueCr > 0 && rows[i].revenueCr < rows[i - 1].revenueCr * 0.4) from = rows[i].endDate;
+  }
+  return from;
+}
+
 const fyLabel = (d) => {
   const [y, m] = d.split("-").map(Number);
   return `FY${String(m > 3 ? y + 1 : y).slice(-2)}`;
@@ -257,21 +277,48 @@ export function buildFundamentals(summary, statements, fx) {
   const history = (kind, label) =>
     revenue(kind).map(({ date, value }) => {
       const profit = at(`${kind}NetIncome`, date);
+      const cr = (name) => crore(inr(at(`${kind}${name}`, date)));
       return {
         period: label(date),
         endDate: date,
         revenueCr: crore(inr(value)),
         netProfitCr: crore(inr(profit)),
         netMarginPct: value && profit !== null ? round((profit / value) * 100) : null,
+        coreProfitCr: cr("NormalizedIncome"), // profit without one-time items, as worked out by Yahoo
+        pretaxCr: cr("PretaxIncome"),
+        taxCr: cr("TaxProvision"),
+        interestCr: cr("InterestExpense"),
+        otherIncomeCr: cr("OtherNonOperatingIncomeExpenses"),
+        depreciationCr: cr("DepreciationAndAmortizationInIncomeStatement"),
+        ...(kind === "annual" && {
+          discontinuedCr: cr("NetIncomeDiscontinuousOperations"),
+          operatingCashCr: cr("OperatingCashFlow"),
+          receivablesCr: cr("AccountsReceivable"),
+          inventoryCr: cr("Inventory"),
+          debtCr: cr("TotalDebt"),
+          equityCr: cr("StockholdersEquity"),
+          sharesCr: crore(at("annualOrdinarySharesNumber", date), 2),
+        }),
       };
     });
+  const annualHistory = history("annual", fyLabel);
+  const usableFrom = comparableFrom(annualHistory);
 
   const ebit = last("annualEBIT");
   const capital =
     ebit && at("annualTotalAssets", ebit.date) !== null && at("annualCurrentLiabilities", ebit.date) !== null
       ? at("annualTotalAssets", ebit.date) - at("annualCurrentLiabilities", ebit.date)
       : null;
-  const fcf = (s.annualFreeCashFlow || []).slice(-3).map((x) => x.value);
+  // Cash flow from before a demerger belongs to the old group.
+  const fcf = (s.annualFreeCashFlow || [])
+    .filter((x) => {
+      const sales = revenue("annual").find((r) => r.date === x.date)?.value;
+      // The year of the split itself still mixes both companies' cash.
+      const ownCash = usableFrom === annualHistory[0]?.endDate || x.date > usableFrom;
+      return ownCash && !(sales > 0 && x.value > sales);
+    })
+    .slice(-3)
+    .map((x) => x.value);
   const debt = inr(num(fin.totalDebt));
   const cash = inr(num(fin.totalCash));
   // Yahoo has no share count for some large companies (TCS), so use the last balance sheet.
@@ -279,6 +326,9 @@ export function buildFundamentals(summary, statements, fx) {
     .filter(Boolean)
     .sort((a, b) => b.date.localeCompare(a.date))[0]?.value;
   const shares = num(st.sharesOutstanding) ?? reportedShares ?? null;
+  const lastYear = annualHistory[annualHistory.length - 1];
+  const statementRoe =
+    lastYear?.equityCr > 0 && lastYear.netProfitCr !== null ? round((lastYear.netProfitCr / lastYear.equityCr) * 100) : null;
   const ebitda = inr(num(fin.ebitda));
   const ev = num(st.enterpriseValue); // in rupees, unlike EBITDA
 
@@ -287,7 +337,7 @@ export function buildFundamentals(summary, statements, fx) {
       eps: round(num(st.trailingEps)),
       bvps: round(num(st.bookValue)), // per-share figures already come in rupees
       evToEbitda: ebitda > 0 && ev !== null ? round(ev / ebitda) : null,
-      roePct: pct(fin.returnOnEquity),
+      roePct: pct(fin.returnOnEquity) ?? statementRoe,
       roaPct: pct(fin.returnOnAssets),
       rocePct: capital > 0 ? round((ebit.value / capital) * 100) : null,
       debtToEquity: num(fin.debtToEquity) === null ? null : round(num(fin.debtToEquity) / 100),
@@ -300,10 +350,82 @@ export function buildFundamentals(summary, statements, fx) {
       netDebtCr: debt !== null && cash !== null ? crore(debt - cash) : null,
       sharesCr: crore(shares, 2),
     },
-    annualHistory: history("annual", fyLabel),
-    quarterlyHistory: history("quarterly", (d) => d.slice(0, 7)).slice(-5),
+    annualHistory,
+    comparableFrom: usableFrom,
+    quarterlyHistory: history("quarterly", (d) => d.slice(0, 7)).slice(-6),
+    analystTargets:
+      num(fin.targetMeanPrice) !== null
+        ? {
+            low: round(num(fin.targetLowPrice)),
+            mean: round(num(fin.targetMeanPrice)),
+            high: round(num(fin.targetHighPrice)),
+            count: num(fin.numberOfAnalystOpinions) ?? 0,
+          }
+        : null,
     profile: { sector: summary?.assetProfile?.sector || null, industry: summary?.assetProfile?.industry || null },
   };
+}
+
+/** How much the share moves, from weekly closes. A demerger looks like a crash, so moves are capped. */
+export function buildPriceStats(closes) {
+  const c = closes.filter((v) => typeof v === "number" && v > 0);
+  if (c.length < 20) return null;
+  const moves = c.slice(1).map((v, i) => Math.max(-0.25, Math.min(0.25, Math.log(v / c[i]))));
+  const mean = moves.reduce((a, b) => a + b, 0) / moves.length;
+  const variance = moves.reduce((a, b) => a + (b - mean) ** 2, 0) / (moves.length - 1);
+  const recent = c.slice(-40);
+  const since = (weeks) => (c.length > weeks ? round((c[c.length - 1] / c[c.length - 1 - weeks] - 1) * 100, 1) : null);
+  return {
+    weeks: c.length,
+    volatilityPct: round(Math.sqrt(variance * 52) * 100, 1),
+    average40w: round(recent.reduce((a, b) => a + b, 0) / recent.length),
+    return1yPct: since(52),
+    return3yPct: since(156),
+  };
+}
+
+async function fetchPriceStats(symbol) {
+  // Yahoo's BSE history is often empty, so the same share's NSE history is tried first.
+  const tries = symbol.endsWith(".BO") ? [symbol.replace(/\.BO$/, ".NS"), symbol] : [symbol];
+  for (const s of tries) {
+    const json = await yahooJson(`/v8/finance/chart/${encodeURIComponent(s)}?range=5y&interval=1wk`).catch((err) => {
+      if (s === symbol) throw err;
+      return null;
+    });
+    const stats = buildPriceStats(json?.chart?.result?.[0]?.indicators?.adjclose?.[0]?.adjclose || []);
+    if (stats) return stats;
+  }
+  throw new Error("not enough price history");
+}
+
+/** Other NSE companies that Yahoo files under the same industry, largest first. */
+export async function fetchIndustryMembers(industry) {
+  const key = `industry:${industry}`;
+  const c = fundamentalsCache.get(key);
+  if (c && Date.now() - c.savedAt < FUNDAMENTALS_TTL_MS) return c.data;
+  const session = await getSession();
+  if (!session || !industry) return [];
+  const json = await yahooJson(
+    `/v1/finance/screener?formatted=false&lang=en-US&region=US&crumb=${encodeURIComponent(session.crumb)}`,
+    session.cookie,
+    {
+      size: 100, offset: 0, sortField: "intradaymarketcap", sortType: "DESC", quoteType: "EQUITY",
+      query: {
+        operator: "AND",
+        operands: [
+          { operator: "EQ", operands: ["exchange", "NSI"] },
+          { operator: "EQ", operands: ["industry", industry] },
+        ],
+      },
+      userId: "", userIdType: "guid",
+    }
+  );
+  const data = (json?.finance?.result?.[0]?.quotes || []).map((q) => ({
+    symbol: q.symbol,
+    marketCapCr: crore(num(q.marketCap), 0),
+  }));
+  if (data.length) fundamentalsCache.set(key, { savedAt: Date.now(), data });
+  return data;
 }
 
 async function fetchFundamentals(symbol) {
@@ -316,14 +438,15 @@ async function fetchFundamentals(symbol) {
       missing.push(label);
       return null;
     });
-  const [summary, statements] = await Promise.all([
+  const [summary, statements, priceStats] = await Promise.all([
     attempt("ratios", fetchSummary(symbol)),
     attempt("financial statements", fetchStatements(symbol)),
+    attempt("price history", fetchPriceStats(symbol)),
   ]);
   const currency = Object.values(statements || {}).flat().find((x) => x.currency)?.currency || summary?.financialData?.financialCurrency;
   const fx = await rateToInr(currency);
   if (fx === null) missing.push(`${currency} exchange rate`);
-  const data = { ...buildFundamentals(summary, statements, fx), missing };
+  const data = { ...buildFundamentals(summary, statements, fx), priceStats, missing };
   if (missing.length === 0) fundamentalsCache.set(symbol, { savedAt: Date.now(), data });
   return data;
 }
@@ -366,6 +489,10 @@ export async function fetchStock(symbol, master) {
     fundamentals: f,
     annualHistory: fund.annualHistory,
     quarterlyHistory: fund.quarterlyHistory,
+    comparableFrom: fund.comparableFrom,
+    analystTargets: fund.analystTargets,
+    priceStats: fund.priceStats,
+    yahooIndustry: fund.profile.industry,
     sentiment: { score: 0, articles: [] },
   };
 }

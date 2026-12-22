@@ -53,6 +53,8 @@ export default async (request) => {
       for (const item of data.quotes || []) {
         if (
           item.symbol &&
+          (item.quoteType || "EQUITY") === "EQUITY" &&
+          !item.symbol.startsWith("0P") && // mutual funds
           (item.symbol.endsWith(".NS") ||
             item.symbol.endsWith(".BO") ||
             ["NSI", "NSE", "BSE", "BOM"].includes(item.exchange)) &&

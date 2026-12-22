@@ -1,27 +1,30 @@
 # Indian Equities Analyzer (NSE/BSE)
 
-A factual, transparent, and Netlify-ready fundamental analysis & valuation workbench for Indian equities (NSE/BSE).
+Check any NSE or BSE stock, track a portfolio against your own goals, and follow new IPOs. Vanilla JavaScript plus Netlify Functions: no build step, no dependencies.
 
-## Features
-- **Live data only**: Netlify Functions (`analyze`, `quotes`, `search`) fetch prices, names, statements and 30-day headlines from Yahoo Finance and Google News RSS. Prices refresh every 30 seconds in market hours. If a source is down, the site shows the error, or your last fetched data marked with its age. No prices are built in.
-- **Factual Valuation Models**:
-  - **Graham Number**: `sqrt(22.5 × EPS × BVPS)` (strictly `N/A` when EPS or BVPS ≤ 0).
-  - **2-Stage FCFF DCF** for non-financials & **Justified P/B Excess Return** for Banks/NBFCs.
-  - **Quality Score (0–10)** with sector-aware checks (ROE, ROCE / Capital Efficiency, D/E, Free Cash Flow).
-- **Interactive Workbench**:
-  - 6 live-normalized Weight Configuration sliders.
-  - Fuzzy search (`tata moters` → `TATAMOTORS.NS`) with adjustable tolerance.
-  - Screener, Peer Comparison, Local History, and 30-Day Sentiment Gauge.
-  - One-click **PDF (Print)**, **Standalone HTML**, and **CSV** exports.
+## Pages
+- **Check a stock**: verdict (Buy, Accumulate, Hold, Reduce, Sell) with reasons, risk level, price range, goal check, accounts check, similar companies, headlines.
+- **My Portfolio**: holdings with a short- or long-term goal, and advice for each. Saved only in the visitor's browser, with backup and restore.
+- **IPOs**: open, upcoming and recently closed issues, GMP, and a check of the accounts. Needs a key, see below.
+- **Stock list**: 48 well-known companies to browse and filter.
+- **Reports**: company, accounts, comparison and portfolio reports as PDF (through the browser's print box) or CSV for Excel.
 
-## Deploy to Netlify
-1. Push this folder to GitHub/GitLab/Bitbucket and connect it in Netlify — `netlify.toml` is pre-configured (`publish = "public"`, `functions = "netlify/functions"`), with **zero build step** and **zero `node_modules` required**.
-2. Or deploy via Netlify CLI:
-   ```bash
-   netlify deploy --prod
-   ```
+## How it decides
+- **Verdict** (`public/js/advice.js`): business strength 35%, price against value 25%, growth 20%, price trend 15%, dividends 5%, minus points for warnings in the accounts. News and peers are shown but not scored. The verdict has not been tested against past returns.
+- **Price range**: from the share's own past price swings. Tested on weekly prices of the 48 listed companies, 80% to 84% of prices ended inside the 80% range. These are today's large companies, so failed ones are not in that test.
+- **Accounts check** (`public/js/redflags.js`): one-time items, profit against cash, unpaid sales, unsold stock, tax, debt and more. Promoter pay, pledged shares, related-party deals and auditor remarks have no free data source and are listed on the page as not checked.
+- **Similar companies** (`netlify/lib/peers.mjs`): hand-made groups by actual business. Companies outside them use Yahoo's wider industry label, and the page says so.
 
-## Run locally
-Use `netlify dev`. Opening `index.html` directly, or using a plain static server, does not start the functions, so no live data loads.
+## Data
+Yahoo Finance (unofficial) and Google News. Nothing is built in or invented: if a source fails, the site shows an error or your last fetched data marked as old.
 
-> **Disclaimer**: Informational and educational use only. Not SEBI-registered investment advice.
+### IPO data
+1. Get a key from the [IPO Guru developer page](https://www.ipoguru.in/developer/login).
+2. In Netlify add the environment variable `IPOGURU_API_KEY`, then deploy again.
+
+The free plan (10 requests a day, non-commercial) gives the list, dates, prices and GMP. Company accounts, and so the IPO analysis, need the Basic plan or higher. Their terms require the credit link shown on the page and do not allow presenting GMP as a prediction.
+
+## Deploy and run
+Connect the repository in Netlify; `netlify.toml` has the settings. Locally use `netlify dev` (opening `index.html` directly does not start the functions). Run the tests with `npm test`.
+
+> For information and learning only. Not advice from a SEBI-registered adviser.

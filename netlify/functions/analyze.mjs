@@ -1,6 +1,7 @@
 // Netlify Function: live analysis of one NSE/BSE stock, with peers and 30-day news sentiment
 import {
   HEADERS,
+  fetchIndustryMembers,
   fetchQuotes,
   fetchStock,
   findMaster,
@@ -8,32 +9,28 @@ import {
   loadMasterIndex,
   normalizeSymbol,
 } from "../lib/market.mjs";
+import { closestBySize, findPeerGroup } from "../lib/peers.mjs";
 
-function selectSectorPeers(targetMeta, masterUniverse, limit = 4) {
-  if (!targetMeta || !masterUniverse.length) return { peers: [], matchLevel: "None" };
-  const candidates = masterUniverse.filter((s) => s.primaryTicker !== targetMeta.primaryTicker);
+const PEER_LIMIT = 5;
+const DEADLINE_MS = 8500; // Netlify stops a function at 10 s
 
-  let pool = candidates.filter(
-    (s) => targetMeta.basicIndustry && s.basicIndustry === targetMeta.basicIndustry
-  );
-  let matchLevel = "Basic Industry";
-
-  if (pool.length < 3 && targetMeta.industry && targetMeta.basicIndustry !== "Diversified") {
-    pool = candidates.filter((s) => s.industry === targetMeta.industry);
-    matchLevel = "Industry";
+/** Same business first. Yahoo's wider industry is only used when we have no group for the company. */
+async function choosePeers(symbol, master, stockPromise, quoteOf) {
+  const nse = findMaster(master, symbol)?.primaryTicker || symbol;
+  const group = findPeerGroup(nse);
+  if (group) {
+    const members = group.members.map((m) => `${m}.NS`);
+    const { quotes } = await fetchQuotes([symbol, ...members]);
+    const listed = members.filter((m) => quotes[m]).map((m) => ({ symbol: m, marketCapCr: quotes[m].marketCapCr }));
+    const picked = closestBySize(listed, quotes[symbol]?.marketCapCr, PEER_LIMIT);
+    return { label: group.name, matchType: "business", symbols: picked.map((p) => p.symbol) };
   }
-
-  if (pool.length === 0) {
-    return { peers: [], matchLevel: "Diversified / Sum-of-the-Parts" };
-  }
-
-  const targetMcap = Math.max(targetMeta.marketCapCr || 1, 1);
-  pool.sort(
-    (a, b) =>
-      Math.abs(Math.log(Math.max(a.marketCapCr || 1, 1) / targetMcap)) -
-      Math.abs(Math.log(Math.max(b.marketCapCr || 1, 1) / targetMcap))
-  );
-  return { peers: pool.slice(0, limit), matchLevel };
+  const industry = (await stockPromise)?.yahooIndustry;
+  if (!industry) return { label: "", matchType: "none", symbols: [] };
+  const own = nse.replace(/\.(NS|BO)$/, "");
+  const members = (await fetchIndustryMembers(industry)).filter((m) => m.symbol.replace(/\.NS$/, "") !== own);
+  const picked = closestBySize(members, (await quoteOf())?.marketCapCr, PEER_LIMIT);
+  return { label: industry, matchType: "industry", symbols: picked.map((p) => p.symbol) };
 }
 
 const POSITIVE_WORDS = new Set([
@@ -104,7 +101,15 @@ function sanitizeHttpUrl(rawUrl) {
 const NEWS_TTL_MS = 15 * 60 * 1000;
 const newsCache = new Map();
 
-async function fetchNewsSentiment(companyName, symbol) {
+/** Google returns loosely related stories; keep those that really name the company. */
+export function namesCompany(title, companyName, aliases = []) {
+  const plain = (s) => ` ${s.toLowerCase().replace(/[^a-z0-9& ]/g, " ").replace(/\s+/g, " ").trim()} `;
+  const words = plain(companyName).replace(/ (the|limited|ltd|corporation|corp|company|co|industries|india|of|\(india\)) /g, " ").trim().split(" ");
+  const names = [words.slice(0, 2).join(" "), ...aliases].filter((n) => n.length > 1);
+  return names.some((n) => plain(title).includes(plain(n)));
+}
+
+async function fetchNewsSentiment(companyName, symbol, aliases) {
   const cached = newsCache.get(symbol);
   if (cached && Date.now() - cached.savedAt < NEWS_TTL_MS) return cached.data;
   const cleanName = companyName
@@ -120,9 +125,9 @@ async function fetchNewsSentiment(companyName, symbol) {
     });
     if (!res.ok) return { score: 0, articles: [] };
     const xml = await res.text();
-    const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 10);
+    const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].slice(0, 40);
 
-    const articles = items.map((m) => {
+    const all = items.map((m) => {
       const block = m[1];
       const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/);
       const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/);
@@ -142,6 +147,7 @@ async function fetchNewsSentiment(companyName, symbol) {
       };
     });
 
+    const articles = all.filter((a) => namesCompany(a.title, companyName, aliases)).slice(0, 10);
     const scored = articles.filter((a) => a.sentiment !== 0);
     const avg =
       scored.length > 0
@@ -158,7 +164,7 @@ async function fetchNewsSentiment(companyName, symbol) {
 
 // Peers are a bonus: never let a slow one push the whole reply past Netlify's 10 s limit.
 const within = (ms, promise) =>
-  Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), ms))]);
+  Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), Math.max(ms, 0)))]);
 
 export default async (request) => {
   const params = new URL(request.url).searchParams;
@@ -170,19 +176,41 @@ export default async (request) => {
     const master = await loadMasterIndex();
     if (lite) return jsonResponse(await fetchStock(symbol, master), 200, 60);
 
-    const { peers, matchLevel } = selectSectorPeers(findMaster(master, symbol), master, 4);
-    const peerSymbols = peers.map((p) =>
-      symbol.endsWith(".BO") && p.bseTicker ? p.bseTicker : p.primaryTicker
-    );
-    // One batched quote request up front, so the per-stock calls below hit the cache.
-    const { quotes } = await fetchQuotes([symbol, ...peerSymbols]);
-    const [stock, sentiment, ...peersData] = await Promise.all([
-      fetchStock(symbol, master),
-      fetchNewsSentiment(quotes[symbol]?.name || symbol, symbol),
-      ...peerSymbols.map((p) => within(5000, fetchStock(p, master).catch(() => null))),
+    const started = Date.now();
+    const { quotes } = await fetchQuotes([symbol]);
+    const stockPromise = fetchStock(symbol, master);
+    stockPromise.catch(() => {}); // awaited below; this stops an early rejection crashing the function
+    const peersPromise = choosePeers(symbol, master, stockPromise.catch(() => null), async () => quotes[symbol])
+      .then(async (chosen) => ({
+        chosen,
+        data: await Promise.all(
+          chosen.symbols.map((p) =>
+            within(DEADLINE_MS - (Date.now() - started), fetchStock(p, master).catch(() => null))
+          )
+        ),
+      }))
+      .catch((err) => {
+        console.error(`peers ${symbol}:`, err.message);
+        return null;
+      });
+    const [stock, sentiment, peers] = await Promise.all([
+      stockPromise,
+      fetchNewsSentiment(quotes[symbol]?.name || symbol, symbol, [
+        symbol.replace(/\.(NS|BO)$/, ""),
+        ...(findMaster(master, symbol)?.aliases || []).filter((a) => !/^\d+$/.test(a)),
+      ]),
+      within(DEADLINE_MS, peersPromise),
     ]);
+    const chosen = peers?.chosen;
     return jsonResponse(
-      { ...stock, sentiment, peerMatchLevel: matchLevel, peersData: peersData.filter(Boolean) },
+      {
+        ...stock,
+        sentiment,
+        peerGroup: chosen
+          ? { label: chosen.label, matchType: chosen.matchType, missing: chosen.symbols.filter((_, i) => !peers.data[i]) }
+          : { label: "", matchType: "failed", missing: [] },
+        peersData: (peers?.data || []).filter(Boolean),
+      },
       200,
       15
     );

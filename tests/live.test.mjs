@@ -1,10 +1,13 @@
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import analyze from "../netlify/functions/analyze.mjs";
+import analyze, { namesCompany } from "../netlify/functions/analyze.mjs";
+import ipos, { resetIpoCache } from "../netlify/functions/ipos.mjs";
 import quotes from "../netlify/functions/quotes.mjs";
-import { resetCaches } from "../netlify/lib/market.mjs";
+import { buildPriceStats, resetCaches } from "../netlify/lib/market.mjs";
+import { closestBySize, findPeerGroup, GROUPS } from "../netlify/lib/peers.mjs";
 import { fakeYahoo } from "./fixtures/fake-yahoo.mjs";
+import { fakeIpoGuru } from "./fixtures/fake-ipoguru.mjs";
 
 const call = (fn, qs) => fn(new Request(`https://site.test/x?${qs}`));
 beforeEach(() => {
@@ -21,7 +24,9 @@ test("name and price come from the live source, not from the index file", async 
   assert.equal(s.fundamentals.pe, 20.2);
   assert.deepEqual(s.annualHistory.map((r) => r.period), ["FY24", "FY25", "FY26"]);
   assert.equal(s.fundamentals.rocePct, 20);
-  assert.equal(s.peersData.length, 4);
+  assert.equal(s.peerGroup.label, "Large IT services");
+  assert.deepEqual(s.peersData.map((p) => p.symbol).sort(), ["HCLTECH.NS", "INFY.NS", "LTM.NS", "TECHM.NS", "WIPRO.NS"]);
+  assert.equal(s.priceStats.weeks, 60);
   assert.equal(s.sentiment.articles.length, 1);
 });
 
@@ -70,6 +75,54 @@ test("many symbols cost one batched request, and unknown ones are reported", asy
 
 test("the site ships no stock prices", () => {
   assert.equal(fs.existsSync(new URL("../public/js/data.js", import.meta.url)), false);
-  const app = fs.readFileSync(new URL("../public/js/app.js", import.meta.url), "utf-8");
-  assert.doesNotMatch(app, /REFERENCE_STOCKS|getSnapshotStock/);
+  const master = fs.readFileSync(new URL("../public/data/nse_bse_master.json", import.meta.url), "utf-8");
+  assert.doesNotMatch(master, /"price"/);
+});
+
+test("peers are in the same business; Yahoo's industry is the fallback and is labelled", async () => {
+  assert.deepEqual(findPeerGroup("TMCV.NS").members, ["ASHOKLEY", "FORCEMOT", "SMLMAH", "OLECTRA"]);
+  assert.ok(!findPeerGroup("RELIANCE.NS").members.includes("TCS"));
+  assert.equal(findPeerGroup("NOSUCH.NS"), null);
+  for (const [name, m] of Object.entries(GROUPS)) assert.equal(new Set(m).size, m.length, name);
+  assert.deepEqual(closestBySize([{ s: 1, marketCapCr: 10 }, { s: 2, marketCapCr: 900 }], 1000, 1).map((x) => x.s), [2]);
+  globalThis.fetch = fakeYahoo();
+  const s = await (await call(analyze, "symbol=PAGEIND.NS")).json();
+  assert.equal(s.peerGroup.matchType, "industry");
+  assert.deepEqual(s.peersData.map((p) => p.symbol), ["SAMEIND.NS"]);
+});
+
+test("a demerger drop does not blow up the price swings", () => {
+  const flat = Array.from({ length: 100 }, (_, i) => 100 + (i % 2));
+  const split = [...flat, ...flat.map((v) => v * 0.4)];
+  assert.ok(buildPriceStats(split).volatilityPct < 30);
+  assert.equal(buildPriceStats([1, 2, 3]), null);
+});
+
+test("headlines must name the company", () => {
+  assert.ok(namesCompany("Tata Motors rises 3%", "Tata Motors Limited"));
+  assert.ok(namesCompany("L&T wins order", "Larsen & Toubro Limited", ["L&T"]));
+  assert.ok(!namesCompany("Meta Tech Ventures Share Price Today", "Tata Motors Limited", ["TMCV"]));
+});
+
+test("IPOs: no key, key, plan limits, and failures", async () => {
+  resetIpoCache();
+  delete process.env.IPOGURU_API_KEY;
+  assert.equal((await (await call(ipos, "")).json()).configured, false);
+  process.env.IPOGURU_API_KEY = "secret-key";
+  globalThis.fetch = fakeIpoGuru({ plan: "free" });
+  const res = await call(ipos, "");
+  assert.match(res.headers.get("netlify-cdn-cache-control"), /durable, s-maxage=10800/);
+  const text = await res.text();
+  assert.equal(JSON.parse(text).ipos.length, 3);
+  assert.doesNotMatch(text, /secret-key/);
+  assert.equal(fetch.calls[0].key, "secret-key");
+  await call(ipos, "");
+  assert.equal(fetch.calls.length, 1, "second request is served from memory");
+  assert.equal((await call(ipos, "slug=../me")).status, 400);
+  resetIpoCache();
+  globalThis.fetch = fakeIpoGuru({ status: 429 });
+  assert.equal((await call(ipos, "")).status, 502);
+  await call(ipos, "");
+  assert.equal(fetch.calls.length, 1, "a used-up limit is not hammered");
+  delete process.env.IPOGURU_API_KEY;
 });

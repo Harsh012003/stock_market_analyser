@@ -1,20 +1,4 @@
-// Deterministic, Factual Financial Calculation, Search & Peer Engine
-
-export const DEFAULT_WEIGHTS = {
-  valuation: 25,
-  quality: 30,
-  growth: 18,
-  sentiment: 12,
-  dividends: 5,
-  peerRank: 10,
-};
-
-export const DEFAULT_SETTINGS = {
-  fuzzyTolerancePct: 20,
-  bullishThreshold: 0.25,
-  bearishThreshold: -0.25,
-  cacheTtlMinutes: 15,
-};
+// Search, fair value and part-scores for one stock
 
 const LEGAL_SUFFIXES = new Set([
   "ltd",
@@ -138,45 +122,6 @@ export function resolveSearchAction(matches) {
   return { action: "disambiguate", candidates: matches.slice(0, 8) };
 }
 
-/**
- * SEBI 4-Tier Basic Industry Peer Selection with log market-cap proximity.
- */
-export function selectSectorPeers(targetStock, masterUniverse, limit = 4) {
-  if (!targetStock || !Array.isArray(masterUniverse)) {
-    return { peers: [], matchLevel: "None" };
-  }
-  const candidates = masterUniverse.filter(
-    (s) => s.primaryTicker !== targetStock.symbol && s.nseSymbol !== targetStock.symbol.replace(/\.(NS|BO)$/i, "")
-  );
-
-  let pool = candidates.filter(
-    (s) => targetStock.basicIndustry && s.basicIndustry === targetStock.basicIndustry
-  );
-  let matchLevel = "Basic Industry";
-
-  if (
-    pool.length < 3 &&
-    targetStock.industry &&
-    targetStock.basicIndustry !== "Diversified"
-  ) {
-    pool = candidates.filter((s) => s.industry === targetStock.industry);
-    matchLevel = "Industry";
-  }
-
-  if (pool.length === 0) {
-    return { peers: [], matchLevel: "Diversified / Sum-of-the-Parts" };
-  }
-
-  const targetMcap = Math.max(targetStock.marketCapCr || 1, 1);
-  pool.sort(
-    (a, b) =>
-      Math.abs(Math.log(Math.max(a.marketCapCr || 1, 1) / targetMcap)) -
-      Math.abs(Math.log(Math.max(b.marketCapCr || 1, 1) / targetMcap))
-  );
-
-  return { peers: pool.slice(0, limit), matchLevel };
-}
-
 export function isFinancialCompany(stock) {
   return Boolean(
     stock?.isFinancial ||
@@ -185,6 +130,13 @@ export function isFinancialCompany(stock) {
       )
   );
 }
+
+/** These sell goods but also own a lender, whose loans distort debt and cash flow in the group accounts. */
+const LENDING_ARMS = new Set(["M&M", "ASHOKLEY", "BAJAJ-AUTO", "TVSMOTOR", "TVSHLTD", "LT", "ESCORTS", "PEL"]);
+export const hasLendingArm = (stock) => LENDING_ARMS.has((stock?.symbol || "").replace(/\.(NS|BO)$/i, ""));
+
+const isUtility = (stock) =>
+  /power|utilit/i.test(`${stock?.macroSector || ""} ${stock?.sector || ""} ${stock?.industry || ""} ${stock?.yahooIndustry || ""}`);
 
 /**
  * Benjamin Graham Number: sqrt(22.5 * EPS * BVPS)
@@ -369,16 +321,22 @@ export function computeQualityAssessment(stock) {
       note: rocePass ? "Healthy operating capital return" : "ROCE below 15% or unavailable",
     });
 
-    // 3. Debt-to-Equity
+    if (hasLendingArm(stock)) {
+      checks.push({ label: "Debt and cash flow", passed: null, note: "Not scored: the group also owns a lending business" });
+      return finishQuality(points, maxPoints, checks);
+    }
+
+    // 3. Debt-to-Equity. Power companies run on long, regulated loans, so more debt is normal there.
     maxPoints += 2;
     const de = f.debtToEquity;
-    const dePass = de !== null && de !== undefined && de <= 0.6;
+    const [safe, fair] = isUtility(stock) ? [1.3, 2.5] : [0.6, 1.1];
+    const dePass = de !== null && de !== undefined && de <= safe;
     if (dePass) points += 2;
-    else if (de !== null && de !== undefined && de <= 1.1) points += 1;
+    else if (de !== null && de !== undefined && de <= fair) points += 1;
     checks.push({
       label: `D/E Ratio (${de !== null && de !== undefined ? de.toFixed(2) : "N/A"})`,
       passed: dePass,
-      note: dePass ? "Conservative leverage (<=0.6)" : "Elevated leverage",
+      note: dePass ? `Comfortable debt (${safe} or less)` : de === null || de === undefined ? "Not available" : "More debt than is comfortable",
     });
 
     // 4. Free Cash Flow
@@ -394,6 +352,10 @@ export function computeQualityAssessment(stock) {
     });
   }
 
+  return finishQuality(points, maxPoints, checks);
+}
+
+function finishQuality(points, maxPoints, checks) {
   const scoreOutOf10 = Number(((points / maxPoints) * 10).toFixed(1));
   const tier =
     scoreOutOf10 >= 7.5
@@ -405,200 +367,69 @@ export function computeQualityAssessment(stock) {
   return { score: scoreOutOf10, tier, checks };
 }
 
+const avg = (values) => (values.length ? values.reduce((a, b) => a + b, 0) / values.length : null);
+const known = (v) => typeof v === "number" && Number.isFinite(v);
+
 /**
- * Sanity Gate: flags unadjusted split/bonus divergence (>15% price/eps vs pe)
- * and quarterly-vs-annual PAT mismatches.
+ * Yearly profit growth over years that describe the same company. Worked out with and without
+ * one-time items, and the lower one is used: neither a windfall nor an "unusual" cost flatters it.
  */
-export function validateFundamentals(stock) {
-  const warnings = [];
-  const f = stock.fundamentals || {};
-  if (stock.price && f.eps && f.eps > 0 && f.pe && f.pe > 0) {
-    const impliedPe = stock.price / f.eps;
-    const diffPct = Math.abs(impliedPe - f.pe) / f.pe;
-    if (diffPct > 0.15) {
-      warnings.push(
-        `Possible unadjusted corporate action: Price/EPS (${impliedPe.toFixed(1)}x) diverges >15% from reported P/E (${f.pe.toFixed(1)}x).`
-      );
-    }
-  }
-  const q = stock.quarterlyHistory || [];
-  const a = stock.annualHistory || [];
-  if (q.length === 4 && a.length > 0) {
-    const qSum = q.reduce((s, r) => s + (r.netProfitCr || 0), 0);
-    const annPat = a[a.length - 1]?.netProfitCr;
-    if (annPat && Math.abs(qSum - annPat) / Math.max(Math.abs(annPat), 1) > 0.1) {
-      warnings.push(
-        `Quarterly PAT sum (₹${Math.round(qSum).toLocaleString("en-IN")} Cr) differs from annual PAT (₹${Math.round(annPat).toLocaleString("en-IN")} Cr).`
-      );
-    }
-  }
-  return warnings;
+export function profitGrowth(stock) {
+  const rows = (stock.annualHistory || []).filter((r) => r.endDate >= (stock.comparableFrom || "")).slice(-3);
+  const yearly = (key) => {
+    const [first, end] = [rows[0]?.[key], rows.at(-1)?.[key]];
+    return rows.length > 1 && first > 0 && end > 0 ? (Math.pow(end / first, 1 / (rows.length - 1)) - 1) * 100 : null;
+  };
+  const found = [yearly("coreProfitCr"), yearly("netProfitCr")].filter((v) => v !== null);
+  return { pct: found.length ? Number(Math.min(...found).toFixed(1)) : null, years: rows.length - 1 };
 }
 
-export function analyzeStock(
-  stock,
-  peerStocks = [],
-  weights = DEFAULT_WEIGHTS,
-  settings = DEFAULT_SETTINGS
-) {
+/**
+ * Fair value plus five part-scores (0-100). News and peers are shown to the reader but never
+ * scored, so a stock gets the same verdict on every page.
+ */
+export function analyzeStock(stock) {
   const f = stock.fundamentals || {};
   const isFin = isFinancialCompany(stock);
   const graham = computeGrahamNumber(f.eps, f.bvps);
   const dcf = computeIntrinsicDcf(stock);
 
-  // Remove 40% Graham Number blend on asset-light compounders (PB > 4 or ROCE > 25%) and all financials
-  const isAssetLightCompounder = (f.pb ?? 0) > 4 || (f.rocePct ?? 0) > 25;
-  let blendedIntrinsic = null;
-  if (isFin || isAssetLightCompounder) {
-    blendedIntrinsic = dcf.value || graham || null;
-  } else if (graham && dcf.value) {
-    blendedIntrinsic = Number((graham * 0.25 + dcf.value * 0.75).toFixed(2));
-  } else {
-    blendedIntrinsic = dcf.value || graham || null;
+  // Graham's formula undervalues companies that need few assets, and lenders
+  const assetLight = (f.pb ?? 0) > 4 || (f.rocePct ?? 0) > 25;
+  let fairValue = dcf.value || null;
+  if (!isFin && !assetLight && graham && dcf.value) {
+    fairValue = Number((graham * 0.25 + dcf.value * 0.75).toFixed(2));
+  }
+  let upsidePct = computeMarginOfSafety(fairValue, stock.price);
+  let fairValueNote = fairValue ? "" : "Not enough profit or cash-flow data for a fair value.";
+  if (upsidePct !== null && (upsidePct > 75 || upsidePct < -50)) {
+    // A formula this far from the market is far more likely to be wrong than right.
+    fairValueNote = `Our formula gave ₹${Math.round(fairValue).toLocaleString("en-IN")}, too far from the market price to trust, so it is ignored.`;
+    fairValue = null;
+    upsidePct = null;
   }
 
-  const mosGraham = computeMarginOfSafety(graham, stock.price);
-  const mosDcf = computeMarginOfSafety(dcf.value, stock.price);
-  const mosBlended = computeMarginOfSafety(blendedIntrinsic, stock.price);
   const quality = computeQualityAssessment(stock);
-  const sanityWarnings = validateFundamentals(stock);
+  const growth = profitGrowth(stock);
 
-  // 1. Valuation score
-  let valScore = 50;
-  if (mosBlended !== null) {
-    valScore = clamp(58 + mosBlended * 1.05, 15, 98);
-  } else if (f.pe) {
-    valScore = clamp(90 - f.pe * 1.2, 15, 90);
-  }
+  let valuation = 40;
+  if (upsidePct !== null) valuation = clamp(55 + upsidePct * 0.6, 15, 95);
+  else if (f.pe) valuation = clamp(85 - f.pe, 20, 75);
 
-  // 2. Quality score
-  const qualScore = clamp(quality.score * 10, 10, 98);
+  const growthParts = [];
+  if (known(f.revenueGrowthPct)) growthParts.push(clamp(45 + f.revenueGrowthPct * 1.6, 10, 95));
+  if (known(growth.pct)) growthParts.push(clamp(45 + growth.pct * 1.6, 10, 95));
 
-  // 3. Growth score
-  const revG = f.revenueGrowthPct ?? 8;
-  const epsG = f.earningsGrowthPct ?? revG;
-  const growthScore = clamp(45 + revG * 1.4 + epsG * 1.1, 15, 98);
-
-  // 4. Sentiment score (responsive to bullishThreshold setting)
-  const sentRaw = stock.sentiment?.score ?? 0;
-  const bullThresh = Math.max(0.05, settings.bullishThreshold ?? 0.25);
-  const sentScore = clamp(50 + (sentRaw / bullThresh) * 18, 10, 95);
-  let sentimentLabel = "Neutral";
-  if (sentRaw >= bullThresh) sentimentLabel = "Bullish";
-  else if (sentRaw <= -(bullThresh)) sentimentLabel = "Bearish";
-
-  // 5. Dividends score
-  const divY = f.dividendYieldPct ?? 0;
-  const divScore = clamp(30 + divY * 22, 25, 95);
-
-  // 6. Peer Rank score (sector-appropriate multiple)
-  let peerRankScore = 60;
-  const peersOnly = (Array.isArray(peerStocks) ? peerStocks : []).filter(
-    (p) => p && p.symbol !== stock.symbol
-  );
-  if (peersOnly.length > 0) {
-    const isCyclical = /energy|oil|telecom|construction|metals|utilities/i.test(
-      `${stock.macroSector || ""} ${stock.sector || ""}`
-    );
-    if (isFin && f.pb && f.roePct) {
-      const selfRatio = f.pb / Math.max(f.roePct, 1);
-      const peerRatios = peersOnly
-        .map((p) =>
-          p.fundamentals?.pb && p.fundamentals?.roePct
-            ? p.fundamentals.pb / Math.max(p.fundamentals.roePct, 1)
-            : null
-        )
-        .filter((v) => v !== null);
-      if (peerRatios.length > 0) {
-        const avg = peerRatios.reduce((a, b) => a + b, 0) / peerRatios.length;
-        peerRankScore = clamp(60 + ((avg - selfRatio) / avg) * 90, 20, 95);
-      }
-    } else if (isCyclical && f.evToEbitda) {
-      const peerEv = peersOnly
-        .map((p) => p.fundamentals?.evToEbitda)
-        .filter((v) => typeof v === "number" && v > 0);
-      if (peerEv.length > 0) {
-        const avg = peerEv.reduce((a, b) => a + b, 0) / peerEv.length;
-        peerRankScore = clamp(60 + ((avg - f.evToEbitda) / avg) * 90, 20, 95);
-      }
-    } else if (f.pe) {
-      const peerPes = peersOnly
-        .map((p) => p.fundamentals?.pe)
-        .filter((v) => typeof v === "number" && v > 0);
-      if (peerPes.length > 0) {
-        const avg = peerPes.reduce((a, b) => a + b, 0) / peerPes.length;
-        peerRankScore = clamp(60 + ((avg - f.pe) / avg) * 90, 20, 95);
-      }
-    }
-  }
-
-  const wSum =
-    (weights.valuation || 0) +
-      (weights.quality || 0) +
-      (weights.growth || 0) +
-      (weights.sentiment || 0) +
-      (weights.dividends || 0) +
-      (weights.peerRank || 0) || 100;
-
-  const totalScore = Math.round(
-    (valScore * (weights.valuation || 0) +
-      qualScore * (weights.quality || 0) +
-      growthScore * (weights.growth || 0) +
-      sentScore * (weights.sentiment || 0) +
-      divScore * (weights.dividends || 0) +
-      peerRankScore * (weights.peerRank || 0)) /
-      wSum
-  );
-
-  let rating = "HOLD";
-  if (totalScore >= 78) rating = "STRONG BUY";
-  else if (totalScore >= 64) rating = "BUY";
-  else if (totalScore < 45) rating = "SELL";
-
-  const strengths = [];
-  const risks = [];
-  if (quality.score >= 7.5) strengths.push(`High quality fundamentals (${quality.score}/10)`);
-  if (f.roePct !== null && f.roePct >= 18) strengths.push(`Strong ROE at ${f.roePct.toFixed(1)}%`);
-  if (mosBlended !== null && mosBlended >= 10)
-    strengths.push(`${mosBlended}% upside vs. intrinsic value estimate`);
-  if ((f.revenueGrowthPct ?? 0) >= 12)
-    strengths.push(`Healthy revenue growth (${f.revenueGrowthPct.toFixed(1)}% YoY)`);
-  if ((f.dividendYieldPct ?? 0) >= 1.5)
-    strengths.push(`Attractive dividend yield (${f.dividendYieldPct.toFixed(2)}%)`);
-  if (strengths.length === 0) strengths.push("Established NSE/BSE listed franchise");
-
-  if (mosBlended !== null && mosBlended < -10)
-    risks.push(`Trading ${Math.abs(mosBlended)}% above intrinsic value estimate`);
-  if (!isFin && f.debtToEquity !== null && f.debtToEquity > 0.7)
-    risks.push(`Elevated Debt-to-Equity (${f.debtToEquity.toFixed(2)}x)`);
-  if (f.pe !== null && f.pe > 35) risks.push(`Rich trailing P/E multiple (${f.pe.toFixed(1)}x)`);
-  if (sentRaw <= -bullThresh) risks.push("Near-term negative news sentiment");
-  if ((f.revenueGrowthPct ?? 10) < 5) risks.push("Modest top-line revenue growth");
-  if (sanityWarnings.length > 0) risks.push(sanityWarnings[0]);
-  if (risks.length === 0) risks.push("Normal equity market & sector cyclicality");
-
+  const above = stock.priceStats?.average40w ? (stock.price / stock.priceStats.average40w - 1) * 100 : null;
+  const subScores = {
+    quality: Math.round(clamp(quality.score * 10, 10, 98)),
+    valuation: Math.round(valuation),
+    growth: Math.round(avg(growthParts) ?? 50),
+    trend: Math.round(above === null ? 50 : clamp(50 + above * 1.5, 15, 85)),
+    dividends: Math.round(clamp(30 + (f.dividendYieldPct ?? 0) * 22, 25, 95)),
+  };
   return {
-    stock,
-    grahamNumber: graham,
-    dcf,
-    blendedIntrinsic,
-    mosGraham,
-    mosDcf,
-    mosBlended,
-    quality,
-    sentimentLabel,
-    sanityWarnings,
-    subScores: {
-      valuation: Math.round(valScore),
-      quality: Math.round(qualScore),
-      growth: Math.round(growthScore),
-      sentiment: Math.round(sentScore),
-      dividends: Math.round(divScore),
-      peerRank: Math.round(peerRankScore),
-    },
-    totalScore,
-    rating,
-    strengths: strengths.slice(0, 3),
-    risks: risks.slice(0, 3),
+    stock, isFinancial: isFin, grahamNumber: graham, dcf, fairValue, fairValueNote, upsidePct, quality,
+    profitGrowthPct: growth.pct, profitGrowthYears: growth.years, aboveAveragePct: above === null ? null : Number(above.toFixed(1)), subScores,
   };
 }

@@ -22,6 +22,9 @@ export function fakeYahoo({ noShares = false, down = false, noSession = false, p
     if (u.pathname.startsWith("/v8/finance/chart/")) {
       const s = decodeURIComponent(u.pathname.split("/").pop());
       if (s.startsWith("NOPE")) return new Response("{}", { status: 404 });
+      if (u.searchParams.get("range") === "5y") {
+        return json({ chart: { result: [{ meta: {}, indicators: { adjclose: [{ adjclose: Array.from({ length: 60 }, (_, i) => 900 + i + (i % 3) * 12) }] } }] } });
+      }
       // As on Yahoo, chartPreviousClose is the close before the requested range.
       const prev = u.searchParams.get("range") === "1d" ? 1000 : 400;
       return json({ chart: { result: [{ meta: { regularMarketPrice: priceOf(s), chartPreviousClose: prev, longName: nameOf(s), currency: "INR" } }] } });
@@ -42,9 +45,10 @@ export function fakeYahoo({ noShares = false, down = false, noSession = false, p
         mk("annualCurrentLiabilities", [5e9, 5e9, 1e10], A), mk("quarterlyOrdinarySharesNumber", [3.6e9], ["2026-09-30"]), mk("annualFreeCashFlow", [1e9, 2e9, 3e9], A),
         mk("quarterlyOperatingRevenue", [7e9, 7e9, 8e9, 8e9], Q), mk("quarterlyNetIncome", [7e8, 7e8, 8e8, 8e8], Q) ] } });
     }
+    if (u.pathname === "/v1/finance/screener") return json({ finance: { result: [{ quotes: [{ symbol: "PAGEIND.NS", marketCap: 5e12 }, { symbol: "SAMEIND.NS", marketCap: 4e12 }] }] } });
     if (u.pathname === "/v1/finance/search") return json({ quotes: [{ symbol: "TATAELXSI.NS", longname: "Tata Elxsi Limited", exchange: "NSI" }] });
     if (u.host === "news.google.com") {
-      return new Response("<rss><item><title>Company profit surges - Mint</title><link>https://example.com/a</link><source>Mint</source></item></rss>");
+      return new Response("<rss><item><title>TCS profit surges - Mint</title><link>https://example.com/a</link><source>Mint</source></item></rss>");
     }
     return new Response("", { status: 404 });
   };
