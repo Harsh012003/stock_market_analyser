@@ -1,5 +1,5 @@
 // A stand-in for Yahoo Finance and Google News, so tests need no network.
-export function fakeYahoo({ noShares = false, down = false, noSession = false, price = 1010, currency = "INR" } = {}) {
+export function fakeYahoo({ noShares = false, down = false, noSession = false, price = 1010, currency = "INR", newsFailures = 0 } = {}) {
   const json = (b) => new Response(JSON.stringify(b), { headers: { "Content-Type": "application/json" } });
   const raw = (v) => ({ raw: v });
   const calls = [];
@@ -48,6 +48,7 @@ export function fakeYahoo({ noShares = false, down = false, noSession = false, p
     if (u.pathname === "/v1/finance/screener") return json({ finance: { result: [{ quotes: [{ symbol: "PAGEIND.NS", marketCap: 5e12 }, { symbol: "SAMEIND.NS", marketCap: 4e12 }] }] } });
     if (u.pathname === "/v1/finance/search") return json({ quotes: [{ symbol: "TATAELXSI.NS", longname: "Tata Elxsi Limited", exchange: "NSI" }] });
     if (u.host === "news.google.com") {
+      if (newsFailures-- > 0) return new Response("", { status: 429 });
       return new Response("<rss><item><title>TCS profit surges - Mint</title><link>https://example.com/a</link><source>Mint</source></item></rss>");
     }
     return new Response("", { status: 404 });

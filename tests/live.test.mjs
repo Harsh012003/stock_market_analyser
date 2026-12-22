@@ -1,7 +1,9 @@
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import analyze, { namesCompany } from "../netlify/functions/analyze.mjs";
+import analyze from "../netlify/functions/analyze.mjs";
+import newsFn from "../netlify/functions/news.mjs";
+import { namesCompany, resetNewsCache } from "../netlify/lib/news.mjs";
 import ipos, { resetIpoCache } from "../netlify/functions/ipos.mjs";
 import quotes from "../netlify/functions/quotes.mjs";
 import { buildPriceStats, resetCaches } from "../netlify/lib/market.mjs";
@@ -12,6 +14,7 @@ import { fakeIpoGuru } from "./fixtures/fake-ipoguru.mjs";
 const call = (fn, qs) => fn(new Request(`https://site.test/x?${qs}`));
 beforeEach(() => {
   resetCaches();
+  resetNewsCache();
   console.error = () => {};
 });
 
@@ -125,4 +128,26 @@ test("IPOs: no key, key, plan limits, and failures", async () => {
   await call(ipos, "");
   assert.equal(fetch.calls.length, 1, "a used-up limit is not hammered");
   delete process.env.IPOGURU_API_KEY;
+});
+
+test("news: one refusal is retried; a lasting one is reported, not shown as no news", async () => {
+  globalThis.fetch = fakeYahoo({ newsFailures: 1 });
+  let s = await (await call(analyze, "symbol=TCS.NS")).json();
+  assert.equal(s.sentiment.failed, false);
+  assert.equal(s.sentiment.articles.length, 1);
+  resetNewsCache();
+  globalThis.fetch = fakeYahoo({ newsFailures: 99 });
+  s = await (await call(analyze, "symbol=TCS.NS")).json();
+  assert.equal(s.price, 1010);
+  assert.equal(s.sentiment.failed, true);
+  assert.equal((await call(newsFn, "symbol=TCS.NS")).status, 502);
+  globalThis.fetch = fakeYahoo();
+  assert.equal((await (await call(newsFn, "symbol=TCS.NS")).json()).articles.length, 1);
+});
+
+test("news: company names made of common words still match their own headlines", () => {
+  assert.ok(namesCompany("Page Industries nears 52-week low", "Page Industries Limited", ["PAGEIND"]));
+  assert.ok(!namesCompany("Front page news on markets", "Page Industries Limited", ["PAGEIND"]));
+  assert.ok(namesCompany("Coal India raises prices", "Coal India Limited", ["COALINDIA"]));
+  assert.ok(!namesCompany("Coal stocks fall", "Coal India Limited", ["COALINDIA"]));
 });

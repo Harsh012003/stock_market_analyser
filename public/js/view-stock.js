@@ -9,6 +9,7 @@ export const recentStocks = () => loadJson(RECENT_KEY, []);
 
 let current = null; // { stock, j }
 let loadId = 0;
+let newsLoading = false;
 let goal = { pct: 20, months: 12, kind: "total" };
 export const currentStock = () => current?.stock || null;
 
@@ -121,12 +122,17 @@ function peersCard(j) {
 
 function newsCard(stock) {
   const items = stock.sentiment?.articles || [];
+  if (stock.sentiment?.failed) {
+    return `<section class="card"><h3>In the news</h3>${newsLoading
+      ? '<p class="soft" role="status">Loading the news…</p>'
+      : '<p class="soft">The news could not be loaded just now. This does not affect the verdict.</p><div class="actions"><button class="btn small" data-news>Try again</button></div>'}</section>`;
+  }
   return `<section class="card"><h3>In the news</h3>${items.length
     ? `<ul class="news">${items.map((a) => {
         const url = safeUrl(a.url);
         return `<li>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(a.title)}</a>` : esc(a.title)}<small>${esc(a.source)}</small></li>`;
       }).join("")}</ul>`
-    : '<p class="soft">No recent headlines found.</p>'}</section>`;
+    : '<p class="soft">No headlines about this company in the last 30 days.</p>'}</section>`;
 }
 
 function numbersCard(j) {
@@ -169,6 +175,7 @@ function draw(box) {
     </section>
     ${rangeCard(j)}${accountsCard(j)}${peersCard(j)}${newsCard(stock)}${numbersCard(j)}`;
   box.querySelectorAll("details").forEach((d, i) => (d.open = Boolean(open[i])));
+  box.querySelector("[data-news]")?.addEventListener("click", () => loadNews(box));
   const a = box.querySelector("#annualChart");
   const q = box.querySelector("#quarterChart");
   if (a) renderAnnualChart(a, stock.annualHistory.filter((r) => r.endDate >= (stock.comparableFrom || "")), "combo");
@@ -182,6 +189,21 @@ function draw(box) {
   });
 }
 
+const typing = (box) => box.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName);
+
+/** Second chance for headlines that failed to load with the rest of the page. */
+async function loadNews(box) {
+  const mine = loadId;
+  newsLoading = true;
+  if (!typing(box)) draw(box);
+  const news = await callApi(`news?symbol=${encodeURIComponent(current.stock.symbol)}`).catch(() => null);
+  if (mine !== loadId || !current) return;
+  newsLoading = false;
+  if (news) current.stock = { ...current.stock, sentiment: news };
+  // While the reader is typing a goal, the next price refresh shows the news instead
+  if (!typing(box)) draw(box);
+}
+
 export async function showStock(box, symbol) {
   const mine = ++loadId;
   if (current?.stock.symbol !== symbol) {
@@ -193,7 +215,9 @@ export async function showStock(box, symbol) {
     if (mine !== loadId) return;
     current = { stock, j: judge(stock) };
     remember(stock);
+    newsLoading = false;
     draw(box);
+    if (stock.sentiment?.failed) setTimeout(() => mine === loadId && current && loadNews(box), 3000);
   } catch (err) {
     if (mine !== loadId) return;
     current = null;
@@ -210,7 +234,7 @@ export function clearStock(box) {
 
 /** New prices for what is on screen. Skipped while the reader is typing in the goal boxes. */
 export async function refreshStock(box) {
-  if (!current || box.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName)) return;
+  if (!current || typing(box)) return;
   const mine = loadId;
   const { stock } = current;
   let next;
@@ -224,6 +248,7 @@ export async function refreshStock(box) {
     next = { ...stock, meta: { ...stock.meta, stale: true, staleReason: err.message } };
   }
   if (mine !== loadId) return;
+  next.sentiment = current.stock.sentiment; // may have loaded while the prices were on their way
   current = { stock: next, j: judge(next) };
   draw(box);
 }
