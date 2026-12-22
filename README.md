@@ -3,7 +3,7 @@
 A factual, transparent, and Netlify-ready fundamental analysis & valuation workbench for Indian equities (NSE/BSE).
 
 ## Features
-- **Live Data + Verified Fallback**: Serverless Netlify Functions (`netlify/functions/analyze.mjs`, `netlify/functions/search.mjs`) fetch live quotes, financial statements, and 30-day news headlines from Yahoo Finance & Google News RSS. When offline or rate-limited, the app transparently switches to a verified FY25 reference snapshot (`Snapshot Mode`).
+- **Live data only**: Netlify Functions (`analyze`, `quotes`, `search`) fetch prices, names, statements and 30-day headlines from Yahoo Finance and Google News RSS. Prices refresh every 30 seconds in market hours. If a source is down, the site shows the error, or your last fetched data marked with its age. No prices are built in.
 - **Factual Valuation Models**:
   - **Graham Number**: `sqrt(22.5 × EPS × BVPS)` (strictly `N/A` when EPS or BVPS ≤ 0).
   - **2-Stage FCFF DCF** for non-financials & **Justified P/B Excess Return** for Banks/NBFCs.
@@ -20,5 +20,8 @@ A factual, transparent, and Netlify-ready fundamental analysis & valuation workb
    ```bash
    netlify deploy --prod
    ```
+
+## Run locally
+Use `netlify dev`. Opening `index.html` directly, or using a plain static server, does not start the functions, so no live data loads.
 
 > **Disclaimer**: Informational and educational use only. Not SEBI-registered investment advice.

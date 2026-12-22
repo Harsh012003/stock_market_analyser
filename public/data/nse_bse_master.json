@@ -3,7 +3,7 @@
     "nseSymbol": "TMCV",
     "bseCode": "500570",
     "primaryTicker": "TMCV.NS",
-    "bseTicker": "TATAMOTORS.BO",
+    "bseTicker": "TMCV.BO",
     "isin": "INE155A01022",
     "name": "Tata Motors Ltd (Commercial Vehicles)",
     "macroSector": "Consumer Discretionary",
@@ -56,17 +56,17 @@
     "marketCapCr": 11200
   },
   {
-    "nseSymbol": "SMLISUZU",
+    "nseSymbol": "SMLMAH",
     "bseCode": "505192",
-    "primaryTicker": "SMLISUZU.NS",
-    "bseTicker": "SMLISUZU.BO",
+    "primaryTicker": "SMLMAH.NS",
+    "bseTicker": "SMLMAH.BO",
     "isin": "INE294B01019",
-    "name": "SML Isuzu Ltd",
+    "name": "SML Mahindra Ltd",
     "macroSector": "Consumer Discretionary",
     "sector": "Automobile and Auto Components",
     "industry": "Automobiles",
     "basicIndustry": "Commercial Vehicles",
-    "aliases": ["SML MAHINDRA", "SML ISUZU", "505192"],
+    "aliases": ["SMLISUZU", "SML MAHINDRA", "SML ISUZU", "505192"],
     "marketCapCr": 2650
   },
   {

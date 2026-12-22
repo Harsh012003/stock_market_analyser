@@ -1,5 +1,5 @@
 // Reference NSE/BSE Snapshot Universe (Post-2025/2026 Corporate Actions, Reconciled Q1-Q4 vs Annual PAT)
-// Used ONLY as a transparent fallback when live Netlify serverless APIs are offline/unreachable.
+// Test fixture only: the website never loads this file.
 
 export const REFERENCE_STOCKS = {
   "TMCV.NS": {

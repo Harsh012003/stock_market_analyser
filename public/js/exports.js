@@ -27,7 +27,7 @@ export function exportCsv(analysis, peerRows = [], activeModules = {}) {
   const rows = [
     ["Indian Equities Analyzer - Factual Export"],
     ["Generated At", new Date().toISOString()],
-    ["Data Source", s.meta?.provider || "Reference Snapshot"],
+    ["Data Source", s.meta?.provider || "Unknown"],
     ["SEBI Basic Industry", s.basicIndustry || s.sector || "N/A"],
     [],
     ["Metric", "Value"],
@@ -138,7 +138,7 @@ export function exportHtmlReport(analysis, peerRows = [], activeModules = {}) {
 </head>
 <body>
   <h1>${escapeHtml(s.name)} (${escapeHtml(s.symbol)})</h1>
-  <p class="muted">Basic Industry: ${escapeHtml(s.basicIndustry || s.sector)} | Data Source: ${escapeHtml(s.meta?.provider || "Reference Snapshot")} | Generated: ${escapeHtml(new Date().toLocaleString("en-IN"))}</p>
+  <p class="muted">Basic Industry: ${escapeHtml(s.basicIndustry || s.sector)} | Data Source: ${escapeHtml(s.meta?.provider || "Unknown")} | Generated: ${escapeHtml(new Date().toLocaleString("en-IN"))}</p>
   <p><span class="badge">${escapeHtml(analysis.rating)} — Score ${escapeHtml(analysis.totalScore)}/100</span></p>
   ${valSection}
   <h2>Key Strengths</h2>

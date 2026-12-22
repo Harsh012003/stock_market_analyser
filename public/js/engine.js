@@ -318,39 +318,43 @@ export function computeQualityAssessment(stock) {
 
   if (isFin) {
     // 2. Return on Assets (RoA)
-    maxPoints += 3;
+    // A figure the source doesn't publish is left out of the score, never assumed good or bad.
     const roa = f.roaPct;
-    const roaPass = roa !== null && roa !== undefined ? roa >= 1.2 : (roe ?? 0) >= 15;
+    const hasRoa = roa !== null && roa !== undefined;
+    const roaPass = hasRoa && roa >= 1.2;
+    if (hasRoa) maxPoints += 3;
     if (roaPass) points += 2.7;
-    else points += 1.5;
+    else if (hasRoa) points += 1.5;
     checks.push({
       label: `RoA (${roa !== null && roa !== undefined ? roa.toFixed(2) + "%" : "N/A"})`,
       passed: roaPass,
-      note: roa !== null && roa !== undefined ? "Bank/NBFC asset profitability (>=1.2%)" : "Derived via ROE stability",
+      note: hasRoa ? "Bank/NBFC asset profitability (>=1.2%)" : "Not available, not scored",
     });
 
     // 3. Capital Adequacy (CAR)
-    maxPoints += 2;
     const car = f.carPct;
-    const carPass = car !== null && car !== undefined ? car >= 14 : (f.earningsGrowthPct ?? 0) >= 10;
+    const hasCar = car !== null && car !== undefined;
+    const carPass = hasCar && car >= 14;
+    if (hasCar) maxPoints += 2;
     if (carPass) points += 2;
-    else points += 1;
+    else if (hasCar) points += 1;
     checks.push({
       label: `Capital Adequacy (${car !== null && car !== undefined ? car.toFixed(1) + "%" : "N/A"})`,
       passed: carPass,
-      note: car !== null && car !== undefined ? "Well-capitalized (>=14%)" : "D/E N/A for financials",
+      note: hasCar ? "Well-capitalized (>=14%)" : "Not available, not scored",
     });
 
     // 4. Asset Quality (Net NPA)
-    maxPoints += 2;
     const nnpa = f.netNpaPct;
-    const npaPass = nnpa !== null && nnpa !== undefined ? nnpa <= 1.0 : true;
+    const hasNpa = nnpa !== null && nnpa !== undefined;
+    const npaPass = hasNpa && nnpa <= 1.0;
+    if (hasNpa) maxPoints += 2;
     if (npaPass) points += 2;
-    else points += 0.5;
+    else if (hasNpa) points += 0.5;
     checks.push({
       label: `Net NPA (${nnpa !== null && nnpa !== undefined ? nnpa.toFixed(2) + "%" : "N/A"})`,
       passed: npaPass,
-      note: npaPass ? "Clean loan book (<=1.0%)" : "Watch asset quality",
+      note: !hasNpa ? "Not available, not scored" : npaPass ? "Clean loan book (<=1.0%)" : "Watch asset quality",
     });
   } else {
     // 2. ROCE

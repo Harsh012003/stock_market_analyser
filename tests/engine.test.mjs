@@ -11,7 +11,7 @@ import {
   validateFundamentals,
   analyzeStock,
 } from "../public/js/engine.js";
-import { REFERENCE_STOCKS, getSnapshotStock } from "../public/js/data.js";
+import { REFERENCE_STOCKS, getSnapshotStock } from "./fixtures/reference-stocks.mjs";
 
 const masterUniverse = JSON.parse(
   fs.readFileSync(new URL("../public/data/nse_bse_master.json", import.meta.url), "utf-8")

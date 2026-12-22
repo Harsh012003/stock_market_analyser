@@ -1,10 +1,8 @@
-import { REFERENCE_STOCKS, getSnapshotStock } from "./data.js";
 import {
   DEFAULT_WEIGHTS,
   DEFAULT_SETTINGS,
   searchMasterUniverse,
   resolveSearchAction,
-  selectSectorPeers,
   analyzeStock,
 } from "./engine.js";
 import { renderSentimentGauge, renderAnnualChart, renderQuarterlyChart } from "./charts.js";
@@ -15,7 +13,7 @@ const STORAGE_KEYS = {
   SETTINGS: "iea_settings_v2",
   MODULES: "iea_modules_v2",
   HISTORY: "iea_history_v2",
-  CACHE: "iea_live_cache_v2",
+  CACHE: "iea_live_cache_v3",
 };
 
 const DEFAULT_MODULES = {
@@ -42,6 +40,9 @@ const state = {
   currentStock: null,
   currentAnalysis: null,
   currentPeers: [],
+  loadId: 0,
+  quotes: {},
+  screenerNote: "",
   screenerSort: { key: "score", dir: -1 },
   dropdownIndex: -1,
 };
@@ -100,61 +101,80 @@ function syncUrlState() {
 async function loadMasterUniverse() {
   try {
     const res = await fetch("/data/nse_bse_master.json");
-    if (res.ok) {
-      state.masterUniverse = await res.json();
-      return;
-    }
+    if (res.ok) state.masterUniverse = await res.json();
   } catch {
-    // fallback below
+    // Search still works through the live search function
   }
-  state.masterUniverse = Object.values(REFERENCE_STOCKS).map((s) => ({
-    nseSymbol: s.symbol.replace(/\.(NS|BO)$/i, ""),
-    primaryTicker: s.symbol,
-    isin: s.isin,
-    name: s.name,
-    macroSector: s.macroSector,
-    sector: s.sector,
-    industry: s.industry,
-    basicIndustry: s.basicIndustry,
-    marketCapCr: s.marketCapCr,
-    aliases: [],
-  }));
+}
+
+/** Calls a Netlify function. Throws an Error that says what actually went wrong. */
+async function callApi(pathAndQuery, timeoutMs = 12000) {
+  let res;
+  try {
+    res = await fetch(`/.netlify/functions/${pathAndQuery}`, { signal: AbortSignal.timeout(timeoutMs) });
+  } catch (err) {
+    throw new Error(
+      err.name === "TimeoutError" ? "The live data server took too long to reply." : "Could not reach the live data server."
+    );
+  }
+  const isJson = (res.headers.get("content-type") || "").includes("json");
+  if (!isJson) {
+    throw new Error(
+      "The live data functions are not running here. Deploy the site on Netlify, or start it locally with `netlify dev` (not by opening index.html)."
+    );
+  }
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.message || json.error || `HTTP ${res.status}`);
+  return json;
+}
+
+function readCache() {
+  return loadJson(STORAGE_KEYS.CACHE, {});
+}
+
+function cacheStock(stock) {
+  const cacheMap = readCache();
+  const { peersData, ...rest } = stock;
+  cacheMap[stock.symbol] = { savedAt: Date.now(), data: rest };
+  for (const p of peersData || []) cacheMap[p.symbol] = { savedAt: Date.now(), data: p };
+  saveJson(STORAGE_KEYS.CACHE, cacheMap);
+}
+
+/** Puts a newer live quote on a stock and updates the ratios that depend on price. */
+function applyQuote(stock, q) {
+  if (!stock || !q?.price) return stock;
+  const f = { ...(stock.fundamentals || {}) };
+  if (f.eps > 0) f.pe = Number((q.price / f.eps).toFixed(2));
+  if (f.bvps > 0) f.pb = Number((q.price / f.bvps).toFixed(2));
+  return {
+    ...stock,
+    name: q.name || stock.name,
+    price: q.price,
+    previousClose: q.previousClose,
+    changePct: q.changePct,
+    high52W: q.high52W ?? stock.high52W,
+    low52W: q.low52W ?? stock.low52W,
+    marketCapCr: q.marketCapCr ?? stock.marketCapCr,
+    fundamentals: f,
+    meta: { ...stock.meta, stale: false, quoteTime: q.quoteTime, marketState: q.marketState, fetchedAt: new Date().toISOString() },
+  };
 }
 
 async function fetchStockData(symbol) {
   const sym = symbol.toUpperCase();
-  const cacheMap = loadJson(STORAGE_KEYS.CACHE, {});
-  const cached = cacheMap[sym];
-  const ttlMs = (state.settings.cacheTtlMinutes || 15) * 60 * 1000;
-
-  if (cached && Date.now() - cached.savedAt < ttlMs) {
-    return cached.data;
-  }
-
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
-    const res = await fetch(
-      `/.netlify/functions/analyze?symbol=${encodeURIComponent(sym)}&withPeers=1`,
-      { signal: controller.signal }
-    );
-    clearTimeout(timer);
-
-    if (res.ok) {
-      const liveData = await res.json();
-      if (liveData && liveData.price) {
-        cacheMap[sym] = { savedAt: Date.now(), data: liveData };
-        saveJson(STORAGE_KEYS.CACHE, cacheMap);
-        return liveData;
-      }
+    const live = await callApi(`analyze?symbol=${encodeURIComponent(sym)}`);
+    if (!live.price) throw new Error("No live price returned.");
+    cacheStock(live);
+    return live;
+  } catch (err) {
+    // Only real data fetched earlier may stand in, and it is labelled with its age.
+    const old = readCache()[sym];
+    if (old?.data?.price) {
+      return { ...old.data, meta: { ...old.data.meta, stale: true, staleReason: err.message } };
     }
-  } catch {
-    // Fall through to snapshot check
+    throw err;
   }
-
-  const snap = getSnapshotStock(sym);
-  if (snap) return snap;
-  throw new Error(`Live API unavailable and no verified snapshot exists for ${sym}.`);
 }
 
 function showDashboardError(symbol, errMsg) {
@@ -184,26 +204,18 @@ async function loadAndRenderSymbol(symbol, matchNote = "") {
   const badge = document.getElementById("dataSourceBadge");
   const badgeText = document.getElementById("dataSourceText");
   document.getElementById("dashboardErrorCard").classList.add("hidden");
+  const loadId = ++state.loadId; // a slower, older request must not overwrite a newer one
   badgeText.textContent = "Fetching live...";
   badge.classList.remove("live");
 
   try {
     const stock = await fetchStockData(symbol);
+    if (loadId !== state.loadId) return;
     state.activeSymbol = stock.symbol;
     state.currentStock = stock;
     syncUrlState();
 
-    const isLive = stock.meta?.source === "live";
-    badge.classList.toggle("live", isLive);
-    badgeText.textContent = isLive
-      ? `Live: ${stock.meta.provider?.split("+")[0]?.trim() || "NSE/BSE"}`
-      : "Snapshot Mode (Post-2025)";
-    document.getElementById("drawerConnTitle").textContent = isLive
-      ? `Connected: ${stock.meta.provider}`
-      : "Offline / Reference Snapshot Mode";
-    document.getElementById("drawerConnSub").textContent = isLive
-      ? `Last fetched: ${new Date(stock.meta.fetchedAt).toLocaleTimeString("en-IN")}`
-      : "Deploy to Netlify for live NSE/BSE & Google News India feeds.";
+    renderDataStatus();
 
     document.getElementById("matchBannerText").textContent =
       matchNote || `Showing ${stock.name} (${stock.symbol})`;
@@ -211,30 +223,78 @@ async function loadAndRenderSymbol(symbol, matchNote = "") {
     recomputeAndRender();
     recordHistory(state.currentAnalysis);
   } catch (err) {
+    if (loadId !== state.loadId) return;
+    state.activeSymbol = symbol; // so Retry retries this stock
     document.getElementById("matchBannerText").textContent = `Error loading ${symbol}`;
     badgeText.textContent = "Unavailable";
+    document.getElementById("drawerConnTitle").textContent = "Live data unavailable";
+    document.getElementById("drawerConnSub").textContent = err.message;
     showDashboardError(symbol, err.message);
   }
 }
 
-function getPeerPoolForStock(stock) {
-  // Prefer synchronous live batched peers returned by analyze.mjs?withPeers=1
-  if (Array.isArray(stock.peersData) && stock.peersData.length > 0) {
-    return stock.peersData;
+function renderDataStatus() {
+  const m = state.currentStock?.meta;
+  if (!m) return;
+  const time = (iso) =>
+    iso
+      ? `${new Date(iso).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} IST`
+      : "unknown time";
+  const open = m.marketState ? m.marketState === "REGULAR" : isMarketHours();
+  document.getElementById("dataSourceBadge").classList.toggle("live", !m.stale);
+  document.getElementById("dataSourceText").textContent = m.stale
+    ? `Old data from ${time(m.fetchedAt)}`
+    : open
+      ? `Live: ${time(m.quoteTime)}`
+      : `Market closed: ${time(m.quoteTime)}`;
+  document.getElementById("drawerConnTitle").textContent = m.stale ? "Live data unavailable" : `Connected: ${m.provider}`;
+  document.getElementById("drawerConnSub").textContent = m.stale
+    ? m.staleReason
+    : m.missing?.length
+      ? `Price is live. Not available right now: ${m.missing.join(", ")}.`
+      : `Last checked: ${time(m.fetchedAt)}`;
+}
+
+/** NSE hours: 09:15 to 15:30 IST on weekdays, with a few minutes either side. */
+function isMarketHours(now = new Date()) {
+  const ist = new Date(now.getTime() + 330 * 60000);
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  return ist.getUTCDay() >= 1 && ist.getUTCDay() <= 5 && mins >= 550 && mins <= 940;
+}
+
+/** Fetches current prices for what is on screen. */
+async function refreshPrices() {
+  if (document.hidden) return;
+  if (state.activeTab === "screener") return loadScreenerQuotes();
+  const stock = state.currentStock;
+  if (!stock) return;
+  const loadId = state.loadId;
+  const symbols = [stock.symbol, ...(stock.peersData || []).map((p) => p.symbol)];
+  try {
+    const { quotes } = await callApi(`quotes?symbols=${encodeURIComponent(symbols.join(","))}`);
+    if (loadId !== state.loadId || !quotes[stock.symbol]) return;
+    state.currentStock = applyQuote(stock, quotes[stock.symbol]);
+    state.currentStock.peersData = (stock.peersData || []).map((p) => applyQuote(p, quotes[p.symbol]));
+    renderDataStatus();
+    recomputeAndRender();
+  } catch (err) {
+    if (loadId !== state.loadId) return;
+    state.currentStock = { ...stock, meta: { ...stock.meta, stale: true, staleReason: err.message } };
+    renderDataStatus();
   }
-  // Otherwise use SEBI 4-tier Basic Industry peer selection from snapshot universe
-  if (stock.meta?.source === "live") {
-    return [];
-  }
-  const snapList = Object.keys(REFERENCE_STOCKS).map((k) => getSnapshotStock(k));
-  const { peers } = selectSectorPeers(stock, snapList.map((s) => ({ ...s, primaryTicker: s.symbol })), 4);
-  return peers;
+}
+
+function scheduleRefresh() {
+  setTimeout(async () => {
+    await refreshPrices();
+    scheduleRefresh();
+  }, isMarketHours() ? 30000 : 300000);
 }
 
 function recomputeAndRender() {
   if (!state.currentStock) return;
   const stock = state.currentStock;
-  const peersOnly = getPeerPoolForStock(stock);
+  const peersOnly = stock.peersData || [];
 
   const analysis = analyzeStock(stock, peersOnly, state.weights, state.settings);
   state.currentAnalysis = analysis;
@@ -280,7 +340,7 @@ function renderDashboard(analysis, peerRows) {
   document.getElementById("stockPriceHero").textContent = fmtInr(s.price);
   const chgEl = document.getElementById("stockChangeHero");
   const chg = s.changePct ?? 0;
-  chgEl.textContent = `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`;
+  chgEl.textContent = s.changePct == null ? "--" : `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`;
   chgEl.className = `price-change mono ${chg >= 0 ? "positive" : "negative"}`;
 
   const badge = document.getElementById("recBadge");
@@ -360,10 +420,10 @@ function renderDashboard(analysis, peerRows) {
   renderChartsOnly();
 
   document.getElementById("dividendsOutlookBody").innerHTML = `
-    <div class="outlook-stat"><span>Dividend Yield</span><strong class="mono">${(f.dividendYieldPct ?? 0).toFixed(2)}%</strong></div>
+    <div class="outlook-stat"><span>Dividend Yield</span><strong class="mono">${f.dividendYieldPct != null ? f.dividendYieldPct.toFixed(2) + "%" : "N/A"}</strong></div>
     <div class="outlook-stat"><span>Revenue Growth (YoY)</span><strong class="mono">${f.revenueGrowthPct !== null && f.revenueGrowthPct !== undefined ? f.revenueGrowthPct.toFixed(1) + "%" : "N/A"}</strong></div>
     <div class="outlook-stat"><span>Earnings Growth (YoY)</span><strong class="mono">${f.earningsGrowthPct !== null && f.earningsGrowthPct !== undefined ? f.earningsGrowthPct.toFixed(1) + "%" : "N/A"}</strong></div>
-    <div class="outlook-stat"><span>Beta (Volatility)</span><strong class="mono">${(f.beta ?? 1.0).toFixed(2)}</strong></div>
+    <div class="outlook-stat"><span>Beta (Volatility)</span><strong class="mono">${f.beta != null ? f.beta.toFixed(2) : "N/A"}</strong></div>
   `;
 
   const tbody = document.getElementById("peerTableBody");
@@ -371,7 +431,7 @@ function renderDashboard(analysis, peerRows) {
     tbody.innerHTML = `<tr><td colspan="7" class="muted-xs">${
       s.basicIndustry === "Diversified"
         ? "Diversified conglomerate — Sum-of-the-Parts (SOTP) framing recommended over single-sector peers."
-        : "No synchronous pure-play peers available in this session."
+        : "No live peers available for this stock."
     }</td></tr>`;
   } else {
     tbody.innerHTML = peerRows
@@ -392,6 +452,47 @@ function renderDashboard(analysis, peerRows) {
   }
 }
 
+/** Live prices for every stock in the index, in one request. */
+async function loadScreenerQuotes() {
+  const symbols = state.masterUniverse.map((m) => m.primaryTicker);
+  if (symbols.length === 0) return;
+  try {
+    const { quotes } = await callApi(`quotes?symbols=${encodeURIComponent(symbols.join(","))}`);
+    Object.assign(state.quotes, quotes);
+    state.screenerNote = "";
+  } catch (err) {
+    state.screenerNote = `Live prices unavailable: ${err.message}`;
+  }
+  renderScreener();
+}
+
+let screenerScoring = false;
+/** Fills in scores a few stocks at a time; gives up if the source keeps refusing. */
+async function loadScreenerScores() {
+  if (screenerScoring) return;
+  screenerScoring = true;
+  const ttl = 6 * 60 * 60 * 1000;
+  const cache = readCache();
+  const queue = state.masterUniverse
+    .map((m) => m.primaryTicker)
+    .filter((sym) => !cache[sym] || Date.now() - cache[sym].savedAt > ttl);
+  let failures = 0;
+  const worker = async () => {
+    while (queue.length > 0 && failures < 4 && state.activeTab === "screener") {
+      const sym = queue.shift();
+      try {
+        cacheStock(await callApi(`analyze?lite=1&symbol=${encodeURIComponent(sym)}`));
+        failures = 0;
+        if (state.activeTab === "screener") renderScreener();
+      } catch {
+        failures += 1;
+      }
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  screenerScoring = false;
+}
+
 function renderScreener() {
   const sectorFilter = document.getElementById("scrSector").value;
   const ratingFilter = document.getElementById("scrRating").value;
@@ -401,23 +502,36 @@ function renderScreener() {
   const minMosRaw = minMosStr === "" ? NaN : parseFloat(minMosStr);
   const hasMinMos = Number.isFinite(minMosRaw);
 
-  // Combine snapshot universe + any cached live stocks
-  const combinedMap = { ...REFERENCE_STOCKS };
-  const cacheMap = loadJson(STORAGE_KEYS.CACHE, {});
-  for (const [sym, entry] of Object.entries(cacheMap)) {
-    if (entry?.data?.price) combinedMap[sym] = entry.data;
-  }
-
-  const allStocks = Object.values(combinedMap);
-  const allAnalyses = allStocks.map((st) =>
-    analyzeStock(st, allStocks.filter((x) => x.basicIndustry === st.basicIndustry), state.weights, state.settings)
+  // Live quote for every index stock; scores appear once its live fundamentals have loaded.
+  const cacheMap = readCache();
+  const rows = state.masterUniverse
+    .filter((m) => state.quotes[m.primaryTicker])
+    .map((m) => {
+      const q = state.quotes[m.primaryTicker];
+      const full = cacheMap[m.primaryTicker]?.data;
+      const base = full || { ...m, symbol: m.primaryTicker, fundamentals: { pe: q.pe, eps: q.eps } };
+      return { stock: applyQuote(base, q), scored: Boolean(full) };
+    });
+  const scoredStocks = rows.filter((x) => x.scored).map((x) => x.stock);
+  const allAnalyses = rows.map(({ stock, scored }) =>
+    scored
+      ? {
+          ...analyzeStock(
+            stock,
+            scoredStocks.filter((x) => x.basicIndustry === stock.basicIndustry),
+            state.weights,
+            state.settings
+          ),
+          scored,
+        }
+      : { stock, scored, rating: "", totalScore: -1, mosBlended: null, quality: { score: -1 } }
   );
 
   const filtered = allAnalyses.filter((a) => {
     const secLabel = a.stock.basicIndustry || a.stock.sector;
     if (sectorFilter !== "ALL" && a.stock.sector !== sectorFilter && secLabel !== sectorFilter) return false;
     if (ratingFilter !== "ALL" && a.rating !== ratingFilter) return false;
-    if (a.quality.score < minQ) return false;
+    if (minQ > 0 && a.quality.score < minQ) return false;
     if (hasMinMos && (a.mosBlended === null || a.mosBlended < minMosRaw)) return false;
     return true;
   });
@@ -444,7 +558,10 @@ function renderScreener() {
     return (va - vb) * dir;
   });
 
-  document.getElementById("screenerCount").textContent = `${filtered.length} of ${allAnalyses.length} equities`;
+  document.getElementById("screenerCount").textContent = state.screenerNote ||
+    (rows.length === 0
+      ? "Loading live prices..."
+      : `${filtered.length} of ${allAnalyses.length} equities, ${scoredStocks.length} scored`);
   document.getElementById("screenerTableBody").innerHTML = filtered
     .map((a) => {
       const f = a.stock.fundamentals || {};
@@ -456,9 +573,9 @@ function renderScreener() {
         <td class="num">${f.pe ? f.pe.toFixed(1) + "x" : "N/A"}</td>
         <td class="num">${f.roePct ? f.roePct.toFixed(1) + "%" : "N/A"}</td>
         <td class="num ${a.mosBlended !== null ? (a.mosBlended >= 0 ? "positive" : "negative") : ""}">${a.mosBlended !== null ? a.mosBlended + "%" : "N/A"}</td>
-        <td class="num">${a.quality.score}/10</td>
-        <td class="num"><strong>${a.totalScore}</strong></td>
-        <td><span class="tier-pill">${escapeHtml(a.rating)}</span></td>
+        <td class="num">${a.scored ? a.quality.score + "/10" : "--"}</td>
+        <td class="num"><strong>${a.scored ? a.totalScore : "--"}</strong></td>
+        <td>${a.scored ? `<span class="tier-pill">${escapeHtml(a.rating)}</span>` : "--"}</td>
       </tr>`;
     })
     .join("");
@@ -477,7 +594,7 @@ function renderPeersTab(peerRows) {
       <div class="metric-row"><span>Price</span><strong class="mono">${fmtInr(p.stock.price)}</strong></div>
       <div class="metric-row"><span>Intrinsic</span><strong class="mono">${fmtInr(p.blendedIntrinsic)}</strong></div>
       <div class="metric-row"><span>Quality</span><strong class="mono">${p.quality.score}/10</strong></div>
-      <div class="metric-row"><span>ROE</span><strong class="mono">${p.stock.fundamentals?.roePct ?? "N/A"}%</strong></div>
+      <div class="metric-row"><span>ROE</span><strong class="mono">${p.stock.fundamentals?.roePct != null ? p.stock.fundamentals.roePct + "%" : "N/A"}</strong></div>
     </div>`
     )
     .join("");
@@ -557,7 +674,7 @@ function initWeightSliders() {
   };
   updateSum();
 
-  wrap.addEventListener("input", (e) => {
+  wrap.oninput = (e) => {
     const key = e.target.dataset.wkey;
     if (!key) return;
     const val = parseInt(e.target.value, 10) || 0;
@@ -566,14 +683,14 @@ function initWeightSliders() {
     updateSum();
     saveJson(STORAGE_KEYS.WEIGHTS, state.weights);
     recomputeAndRender();
-  });
+  };
 
-  document.getElementById("resetWeightsBtn").addEventListener("click", () => {
+  document.getElementById("resetWeightsBtn").onclick = () => {
     state.weights = { ...DEFAULT_WEIGHTS };
     saveJson(STORAGE_KEYS.WEIGHTS, state.weights);
     initWeightSliders();
     recomputeAndRender();
-  });
+  };
 }
 
 function initModuleToggles() {
@@ -616,6 +733,7 @@ function initSearch() {
   const input = document.getElementById("stockSearchInput");
   const dropdown = document.getElementById("searchDropdown");
   let searchAbort = null;
+  let debounce;
 
   const renderDropdown = (items) => {
     state.dropdownIndex = -1;
@@ -639,6 +757,8 @@ function initSearch() {
   const runSearch = async () => {
     const q = input.value.trim();
     if (!q) return;
+    clearTimeout(debounce); // the as-you-type list must not reopen over the result
+    searchAbort?.abort();
 
     const localMatches = searchMasterUniverse(
       q,
@@ -647,51 +767,51 @@ function initSearch() {
     );
     const resolution = resolveSearchAction(localMatches);
 
-    if (resolution.action === "load") {
+    const loadLocal = () => {
       dropdown.classList.add("hidden");
       const top = localMatches[0];
-      const note =
-        resolution.matchType === "fuzzy"
-          ? `✓ Fuzzy match: ${top.item.name} (${resolution.symbol})`
-          : `✓ Matched ${top.item.name} (${resolution.symbol})`;
-      loadAndRenderSymbol(resolution.symbol, note);
-      return;
-    }
+      const how = resolution.matchType === "fuzzy" ? "Fuzzy match" : "Matched";
+      loadAndRenderSymbol(resolution.symbol, `✓ ${how}: ${top.item.name} (${resolution.symbol})`);
+    };
+    // Only an exact ticker, code or alias is certain. The index holds a few dozen stocks, so
+    // anything looser is checked against live search, which covers all of NSE and BSE.
+    if (resolution.action === "load" && resolution.matchType === "exact") return loadLocal();
 
-    if (resolution.action === "disambiguate") {
-      document.getElementById("matchBannerText").textContent =
-        `Multiple matches found for "${q}" — please select one from the list.`;
-      renderDropdown(
-        resolution.candidates.map((c) => ({
-          symbol: c.symbol,
-          name: c.item.name,
-          exchange: c.symbol.endsWith(".BO") ? "BSE" : "NSE",
-          basicIndustry: c.item.basicIndustry,
-        }))
-      );
-      return;
-    }
-
-    // Not in master index -> query live search endpoint first
     dropdown.classList.add("hidden");
+    let hits = [];
     try {
-      const res = await fetch(`/.netlify/functions/search?q=${encodeURIComponent(q)}`);
-      if (res.ok) {
-        const json = await res.json();
-        const hits = json.results || [];
-        if (hits.length === 1) {
-          loadAndRenderSymbol(hits[0].symbol, `✓ Live match: ${hits[0].name}`);
-          return;
-        }
-        if (hits.length > 1) {
-          document.getElementById("matchBannerText").textContent =
-            `Multiple live matches for "${q}" — select one below.`;
-          renderDropdown(hits);
-          return;
-        }
-      }
+      hits = (await callApi(`search?q=${encodeURIComponent(q)}`)).results || [];
     } catch {
-      // fall through
+      // the local index still works
+    }
+    if (resolution.action === "load" && (hits.length === 0 || hits[0].symbol === resolution.symbol)) {
+      return loadLocal();
+    }
+    const seen = new Set(hits.map((h) => h.symbol));
+    for (const c of localMatches) {
+      if (seen.has(c.symbol)) continue;
+      seen.add(c.symbol);
+      hits.push({
+        symbol: c.symbol,
+        name: c.item.name,
+        exchange: c.symbol.endsWith(".BO") ? "BSE" : "NSE",
+        basicIndustry: c.item.basicIndustry,
+      });
+    }
+    // The same company on both exchanges is one match: use its NSE listing.
+    const nse = hits.find((h) => h.symbol.endsWith(".NS"));
+    if (nse && hits.every((h) => h.symbol.replace(/\.(NS|BO)$/, "") === nse.symbol.replace(".NS", ""))) {
+      hits = [nse];
+    }
+    if (hits.length === 1) {
+      loadAndRenderSymbol(hits[0].symbol, `✓ Match: ${hits[0].name}`);
+      return;
+    }
+    if (hits.length > 1) {
+      document.getElementById("matchBannerText").textContent =
+        `Multiple matches for "${q}": select one below.`;
+      renderDropdown(hits);
+      return;
     }
 
     const fallbackSym = q.toUpperCase().includes(".")
@@ -700,7 +820,6 @@ function initSearch() {
     loadAndRenderSymbol(fallbackSym, `Querying live NSE/BSE for ${fallbackSym}...`);
   };
 
-  let debounce;
   input.addEventListener("input", () => {
     clearTimeout(debounce);
     const q = input.value.trim();
@@ -820,7 +939,11 @@ function switchTab(tabName) {
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
   });
-  if (tabName === "screener") renderScreener();
+  if (tabName === "screener") {
+    renderScreener();
+    loadScreenerQuotes();
+    loadScreenerScores();
+  }
 }
 
 function initModalsAndDrawer() {
@@ -879,7 +1002,7 @@ function initModalsAndDrawer() {
   const docs = {
     faq: {
       title: "FAQ & Methodology",
-      html: `<p><strong>How is data sourced?</strong><br/>Netlify Functions query live quotes, financial statements, and Google News India RSS with a 15-minute server cache and batched SEBI 4-tier peer comparison. If offline, the app falls back to the reconciled post-2025/26 snapshot.</p>
+      html: `<p><strong>How is data sourced?</strong><br/>Netlify Functions query live quotes, financial statements, and Google News India RSS Prices refresh every 30 seconds in market hours; Yahoo prices can lag the exchange. If the source is down you see an error, or your last fetched data marked with its age. No built-in prices are used.</p>
              <p><strong>How are peers selected?</strong><br/>Peers are matched strictly by SEBI 4-tier Basic Industry (stepping up to Industry only when &lt;3 peers exist) and ranked by log market-cap proximity.</p>`,
     },
     formulas: {
@@ -891,8 +1014,7 @@ function initModalsAndDrawer() {
     api: {
       title: "Netlify Deployment & API Setup",
       html: `<p>Zero-dependency Node 20+ Netlify Functions in <code>netlify/functions/</code>:</p>
-             <ul><li><code>/.netlify/functions/analyze?symbol=TMCV.NS&amp;withPeers=1</code></li><li><code>/.netlify/functions/search?q=tata</code></li></ul>
-             <p>Optionally set <code>EODHD_API_KEY</code> in Netlify environment variables for institutional EODHD fundamentals.</p>`,
+             <ul><li><code>/.netlify/functions/analyze?symbol=TMCV.NS</code></li><li><code>/.netlify/functions/quotes?symbols=TCS.NS,INFY.NS</code></li><li><code>/.netlify/functions/search?q=tata</code></li></ul>`,
     },
   };
 
@@ -962,7 +1084,7 @@ function initEventDelegation() {
   });
 
   const sectorSel = document.getElementById("scrSector");
-  const sectors = [...new Set(Object.values(REFERENCE_STOCKS).map((s) => s.basicIndustry || s.sector))].sort();
+  const sectors = [...new Set(state.masterUniverse.map((s) => s.basicIndustry || s.sector))].sort();
   sectors.forEach((sec) => {
     const opt = document.createElement("option");
     opt.value = sec;
@@ -1009,4 +1131,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   renderHistoryTab();
   if (state.activeTab !== "dashboard") switchTab(state.activeTab);
   loadAndRenderSymbol(state.activeSymbol);
+  scheduleRefresh();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshPrices();
+  });
 });

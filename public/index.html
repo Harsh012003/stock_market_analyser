@@ -56,7 +56,7 @@
           id="stockSearchInput"
           type="text"
           autocomplete="off"
-          placeholder="Search NSE/BSE ticker or company (e.g., TATAMOTORS.NS, TCS, HDFC Bank, Reliance)..."
+          placeholder="Search NSE/BSE ticker or company (e.g., TCS, HDFC Bank, Reliance)..."
           aria-label="Search NSE or BSE stock"
         />
         <button id="clearSearchBtn" class="icon-clear" title="Clear search" aria-label="Clear search">&times;</button>
@@ -109,7 +109,7 @@
         <div id="dashboardErrorCard" class="card error-card hidden">
           <div>
             <strong id="errorTitle">Unable to load equity data</strong>
-            <div id="errorMessage" class="muted-xs">Live API failed and no snapshot record exists for this symbol.</div>
+            <div id="errorMessage" class="muted-xs">Live data could not be loaded.</div>
           </div>
           <button id="retryFetchBtn" class="btn btn-primary btn-sm">Retry</button>
         </div>
@@ -341,7 +341,7 @@
             <span class="muted-xs">Factual &amp; Auditable</span>
           </div>
           <p class="report-intro">
-            Generate a clean, print-ready PDF, standalone HTML research note, or Excel-compatible CSV for the currently loaded equity (<strong id="reportActiveSym">TATAMOTORS.NS</strong>). All weights, formulas, and data sources are embedded in the export.
+            Generate a clean, print-ready PDF, standalone HTML research note, or Excel-compatible CSV for the currently loaded equity (<strong id="reportActiveSym">--</strong>). All weights, formulas, and data sources are embedded in the export.
           </p>
           <div class="export-cards-grid">
             <div class="export-tile">
@@ -378,7 +378,7 @@
         <div class="drawer-sec-title">Data &amp; Connection Status</div>
         <div class="status-box">
           <div id="drawerConnTitle" class="status-main">Checking Netlify Live API...</div>
-          <div id="drawerConnSub" class="muted-xs">Automatically falls back to verified FY25 snapshot if offline.</div>
+          <div id="drawerConnSub" class="muted-xs">Prices refresh automatically while this page is open.</div>
         </div>
       </div>
 
