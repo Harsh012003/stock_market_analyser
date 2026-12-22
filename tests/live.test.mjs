@@ -161,3 +161,12 @@ test("search: finds companies however the name is typed", async () => {
     "d mart": "DMART.NS", zomato: "ETERNAL.NS", relience: "RELIANCE.NS", "j k cement": "JKCEMENT.NS", "TCS.NS": "TCS.NS", xyzqwk: undefined,
   })) assert.equal(await first(q), symbol, q);
 });
+
+test("ipos: grey market premiums are never passed on", async () => {
+  resetIpoCache();
+  process.env.IPOGURU_API_KEY = "test";
+  globalThis.fetch = async () => new Response(JSON.stringify({ success: true, plan: "free", data: [{ slug: "a-ipo", name: "A", gmp: { price: "9" } }] }));
+  const out = await (await call(ipos, "")).json();
+  delete process.env.IPOGURU_API_KEY;
+  assert.deepEqual(out.ipos, [{ slug: "a-ipo", name: "A" }]);
+});
